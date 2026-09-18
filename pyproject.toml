@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "comfyui-mcp-bridge"
+version = "1.0.0"
+description = "让 AI 通过 MCP 协议驱动 ComfyUI：6 个自定义节点 + 控制面 /mcp/* 路由 + 独立 MCP stdio 服务器。"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+keywords = ["comfyui", "mcp", "model-context-protocol", "ai", "image-generation"]
+dependencies = [
+    # 控制面（跑在 ComfyUI 进程内）依赖 ComfyUI 自带的 aiohttp；此处方不重复声明。
+]
+
+[project.optional-dependencies]
+# MCP 那一侧（独立进程，可装在与 ComfyUI 不同的机器上）
+mcp = ["mcp>=1.2", "httpx>=0.27"]
+# 开发 / 测试
+dev = ["mcp>=1.2", "httpx>=0.27", "pytest>=8", "pytest-asyncio>=0.23"]
+
+[project.scripts]
+comfyui-mcp-server = "mcp_server:main"
+
+[tool.setuptools]
+py-modules = ["mcp_server"]
+
+[tool.setuptools.packages.find]
+include = ["comfyui_mcp_bridge*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]

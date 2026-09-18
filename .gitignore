@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+.venv_mcp/
+*.egg-info/
+.DS_Store
+.env
+comfy_mcp_outputs/

@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "comfyui-bridge": {
+      "command": "C:/Users/Administrator/.workbuddy/binaries/python/envs/comfymcp/Scripts/python.exe",
+      "args": ["C:/Users/Administrator/WorkBuddy/2026-09-02-14-35-31/comfyui-mcp-bridge/mcp_server.py"],
+      "env": {
+        "COMFY_URL": "http://103.71.69.203:8188",
+        "COMFY_MCP_INLINE_IMAGES": "1",
+        "COMFY_MCP_UPLOAD_LOCAL": "auto"
+      }
+    }
+  }
+}

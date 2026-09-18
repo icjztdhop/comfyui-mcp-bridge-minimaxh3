@@ -1,0 +1,5 @@
+# ComfyUI 侧运行本插件无需额外依赖（仅用 ComfyUI 自带的 aiohttp）。
+# MCP 服务器 mcp_server.py（运行在 AI 客户端所在机器，非 ComfyUI 内）需要：
+#   mcp>=1.2
+#   httpx
+# 安装方式见 README.md / DEPLOY.md。

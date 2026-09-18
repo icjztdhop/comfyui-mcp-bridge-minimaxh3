@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "comfyui-bridge": {
+      "command": "python",
+      "args": ["/abs/path/to/comfyui-mcp-bridge/mcp_server.py"],
+      "env": {
+        "COMFY_URL": "http://103.71.69.203:8188",
+        "COMFY_MCP_INLINE_IMAGES": "1",
+        "COMFY_MCP_UPLOAD_LOCAL": "auto"
+      }
+    }
+  }
+}
