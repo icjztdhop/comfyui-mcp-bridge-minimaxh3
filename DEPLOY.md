@@ -33,6 +33,39 @@ AI 客户端  ──MCP(stdio)──▶  mcp_server.py（独立进程）
 
 ---
 
+## A. 推荐方案：发布到 GitHub + ComfyUI-Manager 安装（Git 安装）
+
+> 本仓库的**根目录本身就是 ComfyUI 节点包**（含 `__init__.py`），所以 ComfyUI-Manager 用
+> 「Git URL 安装」克隆后，直接落在 `custom_nodes/<repo-name>/`，无需再手动复制 `comfyui_mcp_bridge/` 子目录。
+
+### A.1 推送到 GitHub（本地仓库已就绪）
+
+仓库已 `git init` 并提交（分支 `main`，20 个文件）。你只需加 remote 并推送：
+
+```bash
+cd <本仓库目录>
+git remote add origin https://github.com/<你的用户名>/<仓库名>.git
+git push -u origin main
+```
+
+- 在 GitHub 新建**空仓库**（不要勾选 README / LICENSE / .gitignore），保持空仓库直接 push。
+- 本地分支已命名为 `main`，与 GitHub 默认分支一致，避免 clone 到空 `main` 的坑。
+
+### A.2 在 ComfyUI 里 Git 安装
+
+1. 打开 ComfyUI → 顶部 **Manager** → **Install via Git URL**（或在 Custom Nodes 列表搜索）。
+2. 粘贴仓库 URL：`https://github.com/<你的用户名>/<仓库名>.git`
+3. 点安装，等待完成后按提示 **Restart** ComfyUI。
+4. 启动日志应出现 `[MCP Bridge] 已注册 6 个节点`；浏览器访问 `http://<comfy>:/8188/mcp/ping` 返回 `ok`。
+
+> 节点侧零额外 pip 依赖，Manager 的 `pip install -r requirements.txt` 只会读到注释，不会失败。
+
+### A.3 配置 MCP 客户端
+
+见「3. 本地 MCP 服务器部署」与 `examples/clients/`，把 `mcp_server.py` 路径与 `COMFY_URL` 填好即可。
+
+---
+
 ## 2. 远程 ComfyUI 安装（插件侧）
 
 > 所有脚本在 `examples/deploy/` 下，可直接下载到远程执行。脚本里路径变量已按本例
@@ -140,34 +173,34 @@ curl -X POST http://127.0.0.1:8188/mcp/compile -H 'content-type: application/jso
 
 ---
 
-## 8. 文件清单（本仓库）
+## 8. 文件清单（本仓库 = Git 安装源）
 
 ```
-comfyui-mcp-bridge/
+comfyui-mcp-bridge/                # 仓库根目录 = ComfyUI 节点包
 ├── DEPLOY.md                      # 本文件
 ├── README.md                      # 架构 / 配置 / 使用 / 其他 AI 连接
 ├── PROTOCOL.md                    # 协议细节（节点契约、参数注入、转换规则）
-├── mcp_server.py                  # MCP stdio 服务器（独立进程）
-├── pyproject.toml
+├── pyproject.toml                 # setuptools，含 comfyui-mcp-server 入口
+├── requirements.txt               # 仅注释：节点侧无额外 pip 依赖
 ├── .env.example
-├── comfyui_mcp_bridge/            # ← 放进 custom_nodes 的插件
-│   ├── __init__.py
-│   ├── nodes.py                   # 6 个 MCP*Input 节点
-│   ├── routes.py                  # 控制面 /mcp/*（已修复 plugin_dir 扫描路径）
-│   ├── ports.py                   # 端口扫描 + 参数注入
-│   ├── graph_convert.py           # UI→API 转换
-│   └── media.py                   # 图片解析
+├── .gitignore
+├── __init__.py                    # 节点入口 + /mcp/* 路由注册
+├── nodes.py                       # 6 个 MCP*Input 节点
+├── routes.py                      # 控制面 /mcp/*（已修复 plugin_dir 扫描路径）
+├── ports.py                       # 端口扫描 + 参数注入
+├── graph_convert.py               # UI→API 转换
+├── media.py                       # 图片解析
+├── mcp_server.py                  # MCP stdio 服务器（独立进程）
+├── mcp_workflows/
+│   └── MiniMax_H3_mcp.json        # 示例工作流（已包装成 MCP tool）
 └── examples/
-    ├── MiniMax_H3_mcp.json        # 示例工作流
-    ├── clients/                   # 各 AI 客户端 MCP 配置
-    │   ├── claude_desktop_config.json
-    │   ├── cursor_mcp.json
-    │   ├── cline_mcp_settings.json
-    │   ├── continue_config.yaml
-    │   └── workbuddy_mcp.json
-    └── deploy/                    # 远程安装 / 重启 / 验证 + 本地 venv 脚本
-        ├── 01_install_plugin.sh
-        ├── 02_restart_comfy.sh
-        ├── 03_verify.sh
-        └── setup_local_mcp.sh
+    └── clients/                   # 各 AI 客户端 MCP 配置
+        ├── claude_desktop_config.json
+        ├── cursor_mcp.json
+        ├── cline_mcp_settings.json
+        ├── continue_config.yaml
+        └── workbuddy_mcp.json
 ```
+
+> 远程手动安装用的 `examples/deploy/*.sh` 与 `bridge.tar.gz` 在「发布用 tarball」里单独打包，
+> 不在本 Git 仓库中——Git 安装（A 章）无需它们。

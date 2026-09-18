@@ -1,6 +1,8 @@
 """comfyui-mcp-bridge —— 让 AI 通过 MCP 协议驱动 ComfyUI。
 
-安装：把本目录（``comfyui_mcp_bridge``）放到 ``ComfyUI/custom_nodes/`` 下，重启 ComfyUI。
+安装：把本仓库（仓库根即节点包，含本 ``__init__.py``）克隆 / 放到 ``ComfyUI/custom_nodes/`` 下，
+重启 ComfyUI。用 ComfyUI-Manager「Install via Git URL」安装时，仓库会被克隆到
+``custom_nodes/<repo-name>/``，无需再复制子目录。
 启动日志里应该能看到 ``[MCP Bridge] 已注册 6 个节点``。
 """
 
