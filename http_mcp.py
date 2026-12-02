@@ -98,14 +98,18 @@ SESSIONS = _Sessions()
 
 # ---------------------------------------------------------------- 工具清单
 
-def _workflow_tools() -> List[Dict[str, Any]]:
-    """把带 MCPWorkflowInput 的工作流变成工具。schema 用 ports 里现成的那份。"""
-    tools: List[Dict[str, Any]] = []
+def _workflow_index() -> Dict[str, Dict[str, Any]]:
+    """工具名 → {workflow, description, input_schema, output_kind}。
+
+    列表和调用共用这一份：否则会出现「列出来了但调不动」——
+    这个 bug 真的发生过一次（tools/list 有 18 个，tools/call 只认 17 个）。
+    """
+    index: Dict[str, Dict[str, Any]] = {}
     try:
         object_info = routes.get_object_info()
     except Exception as exc:  # noqa: BLE001
         logger.warning("[MCP-HTTP] 拿不到 object_info，工作流工具为空: %s", exc)
-        return tools
+        return index
 
     for name, path in routes._iter_workflow_files():
         try:
@@ -123,19 +127,51 @@ def _workflow_tools() -> List[Dict[str, Any]]:
         if any("没有 MCPWorkflowInput" in w for w in spec.warnings):
             continue
         data = spec.to_dict()
+
         description = (data.get("description") or "").strip() or (
             f"运行 ComfyUI 工作流 '{os.path.splitext(name)[0]}'。"
             "（该工作流的入口节点没填说明，建议补上，模型才知道什么时候该用它。）"
         )
-        description += f"\n产出类型: {data.get('output_kind', 'auto')}。生成可能耗时较久，请耐心等待返回。"
-        tools.append(
-            {
-                "name": data["tool_name"],
-                "description": description,
-                "inputSchema": data.get("input_schema") or {"type": "object", "properties": {}},
-            }
+        description += (
+            f"\n产出类型: {data.get('output_kind', 'auto')}。"
+            "单端口形态不推进度，超过一分钟的生成建议 wait=false 拿 prompt_id，"
+            "再用 comfy_wait 续等；否则可能撞客户端自己的工具超时。"
         )
-    return tools
+
+        # HTTP 形态补两个非端口参数：能不能等、等多久。
+        # 不加的话模型没有手段把长任务改成「先拿 id 再续等」。
+        schema = dict(data.get("input_schema") or {"type": "object", "properties": {}})
+        props = dict(schema.get("properties") or {})
+        props["wait"] = {
+            "type": "boolean",
+            "default": True,
+            "description": "false 则提交完立刻返回 prompt_id，不等出结果。",
+        }
+        props["timeout"] = {
+            "type": "number",
+            "description": f"等待上限（秒）。默认 {tool_impl.DEFAULT_TIMEOUT:.0f}。",
+        }
+        schema["properties"] = props
+        schema.pop("additionalProperties", None)
+
+        index[data["tool_name"]] = {
+            "workflow": name,
+            "description": description,
+            "input_schema": schema,
+        }
+    return index
+
+
+def _workflow_tools() -> List[Dict[str, Any]]:
+    """把带 MCPWorkflowInput 的工作流变成工具。schema 用 ports 里现成的那份。"""
+    return [
+        {
+            "name": tool_name,
+            "description": item["description"],
+            "inputSchema": item["input_schema"],
+        }
+        for tool_name, item in _workflow_index().items()
+    ]
 
 
 def tool_list() -> List[Dict[str, Any]]:
@@ -225,9 +261,55 @@ async def _call_tool(params: Dict[str, Any], request: web.Request) -> Dict[str, 
     args = params.get("arguments") or {}
     if not isinstance(args, dict):
         raise RpcError(INVALID_PARAMS, "arguments 必须是对象")
+    name = str(name)
+
+    # 工作流工具（如 minimax_h3_ref2v）不是一个独立的 handler，它就是
+    # comfy_run_workflow + 固定的 workflow 名。所以这里先查内置，查不到再当工作流工具。
+    if name not in tool_impl.DISPATCH:
+        index = _workflow_index()
+        hit = index.get(name)
+        if hit is None:
+            available = "、".join(sorted(index)) or "（当前没有登记合格工作流）"
+            return {
+                "content": [{
+                    "type": "text",
+                    "text": (
+                        f"❌ 没有这个工具：{name}\n"
+                        f"内置工具见 tools/list（17 个，都以 comfy_ 开头）；"
+                        f"工作流工具目前有：{available}"
+                    ),
+                }],
+                "isError": True,
+            }
+        # 端口参数要装进 inputs：run_workflow 只认 {"workflow", "inputs", "wait", "timeout"}
+        forwarded: Dict[str, Any] = {
+            "workflow": hit["workflow"],
+            "inputs": {k: v for k, v in args.items() if k not in ("wait", "timeout", "overrides")},
+        }
+        forwarded["wait"] = args.get("wait", True) is not False
+        if args.get("timeout") is not None:
+            forwarded["timeout"] = args["timeout"]
+        if args.get("overrides"):
+            forwarded["overrides"] = args["overrides"]
+        try:
+            result = await tool_impl.run_workflow(forwarded)
+        except tool_impl.ToolError as exc:
+            return {"content": [{"type": "text", "text": f"❌ {exc}"}], "isError": True}
+        except (ConversionError, PortError) as exc:
+            return {"content": [{"type": "text", "text": f"❌ {exc}"}], "isError": True}
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("[MCP-HTTP] 工作流工具 %s 崩了", name)
+            return {
+                "content": [{
+                    "type": "text",
+                    "text": f"❌ {name} 执行出错：{type(exc).__name__}: {exc}",
+                }],
+                "isError": True,
+            }
+        return {"content": _build_content(result, request), "isError": result.is_error}
 
     try:
-        result = await tool_impl.call_tool(str(name), args)
+        result = await tool_impl.call_tool(name, args)
     except tool_impl.ToolError as exc:
         return {"content": [{"type": "text", "text": f"❌ {exc}"}], "isError": True}
     except (ConversionError, PortError) as exc:

@@ -372,6 +372,59 @@ async def main():
         await run_case(v_mid, "中间版 sync(prompt_id, prompt)")
         await run_case(v_new, "新版 (prompt_id, prompt, partial_execution_list)", partial_seen=seen)
         await run_case(v_new, "新版 + 6 元组队列项", sensitive=True)
+
+        # ------------------------------------ [12] 工作流工具必须真的调得到
+        #
+        # 真机上踩过：tools/list 列出 18 个（17 内置 + minimax_h3_ref2v），
+        # 但 tools/call 调 minimax_h3_ref2v 回「没有这个工具」——
+        # 因为分发只查了 tool_impl.DISPATCH。列表和分发必须共用一份索引。
+        print("[12] 工作流工具名要能分发到 run_workflow")
+        fake = {
+            "minimax_h3_ref2v": {
+                "workflow": "MiniMax_H3_mcp.json",
+                "description": "假工作流",
+                "input_schema": {"type": "object", "properties": {"prompt": {"type": "string"}}},
+            }
+        }
+        captured: dict = {}
+
+        async def fake_run_workflow(args):
+            captured.update(args)
+            return tool_impl.ToolResult("跑完了", [], is_error=False)
+
+        original_index = http_mcp._workflow_index
+        original_run = tool_impl.run_workflow
+        http_mcp._workflow_index = lambda: fake
+        tool_impl.run_workflow = fake_run_workflow
+        try:
+            resp, body = await rpc(
+                client,
+                req("tools/call", {
+                    "name": "minimax_h3_ref2v",
+                    "arguments": {"prompt": "一只猫", "duration": 2, "wait": False},
+                }, id_=90),
+            )
+            check("工作流工具调得动", resp.status == 200
+                  and body.get("result", {}).get("isError") is not True, body)
+            check("转成 run_workflow 的 workflow 参数",
+                  captured.get("workflow") == "MiniMax_H3_mcp.json", captured.get("workflow"))
+            # 端口参数必须落在 inputs 里：run_workflow 只从 inputs 取值，
+            # 平铺在顶层的话参数会被静默丢掉（这个坑差点也踩上）。
+            check("端口参数装进 inputs",
+                  captured.get("inputs") == {"prompt": "一只猫", "duration": 2},
+                  captured.get("inputs"))
+            check("wait 不被塞进 inputs", "wait" not in (captured.get("inputs") or {}))
+            check("wait=false 透传", captured.get("wait") is False, captured.get("wait"))
+
+            resp, body = await rpc(
+                client, req("tools/call", {"name": "没有这个", "arguments": {}}, id_=91)
+            )
+            text = body["result"]["content"][0]["text"]
+            check("未知工具列出可用工作流工具",
+                  body["result"].get("isError") is True and "minimax_h3_ref2v" in text, text[:160])
+        finally:
+            http_mcp._workflow_index = original_index
+            tool_impl.run_workflow = original_run
     finally:
         await client.close()
 
