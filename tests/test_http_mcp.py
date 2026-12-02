@@ -251,6 +251,59 @@ async def main():
         extra = impl_names - spec_names
         check("每个 schema 都有实现", not missing, f"缺实现: {missing}")
         check("没有多余的实现", not extra, f"多出来: {extra}")
+
+        # ------------------------------------------------- [10] 插件内 object_info 要带 outputs
+        #
+        # 真机上踩过：插件内校验说「CheckpointLoaderSimple 只有 0 个输出」，
+        # 因为 build_object_info() 当初只为 UI→API 转换服务，只挑 input。
+        # 而图校验要看输出槽位——["1", 2] 合不合法取决于节点有几个输出。
+        print("[10] 插件内 object_info 必须含输出槽位")
+        import types as pytypes
+
+        from comfyui_mcp_bridge import graph_convert
+
+        class _FakeLoader:
+            RETURN_TYPES = ("MODEL", "CLIP", "VAE")
+            RETURN_NAMES = ("MODEL", "CLIP", "VAE")
+
+            @classmethod
+            def INPUT_TYPES(cls):
+                return {"required": {"ckpt_name": (["a.safetensors"],)}}
+
+        class _FakeSaver:
+            RETURN_TYPES = ()
+            OUTPUT_NODE = True
+
+            @classmethod
+            def INPUT_TYPES(cls):
+                return {"required": {"images": ("IMAGE",)}}
+
+        fake_nodes = pytypes.ModuleType("nodes")
+        fake_nodes.NODE_CLASS_MAPPINGS = {
+            "CheckpointLoaderSimple": _FakeLoader,
+            "SaveImage": _FakeSaver,
+        }
+        saved = sys.modules.get("nodes")
+        sys.modules["nodes"] = fake_nodes
+        try:
+            info = graph_convert.build_object_info()
+        finally:
+            if saved is None:
+                sys.modules.pop("nodes", None)
+            else:
+                sys.modules["nodes"] = saved
+
+        loader = info.get("CheckpointLoaderSimple") or {}
+        check("有 output 字段", "output" in loader, list(loader))
+        check("output 是 3 个槽位", loader.get("output") == ["MODEL", "CLIP", "VAE"],
+              loader.get("output"))
+        check("output_name 跟着 RETURN_NAMES",
+              loader.get("output_name") == ["MODEL", "CLIP", "VAE"], loader.get("output_name"))
+        check("非输出节点标 false", loader.get("output_node") is False,
+              loader.get("output_node"))
+        saver = info.get("SaveImage") or {}
+        check("输出节点标 true", saver.get("output_node") is True, saver.get("output_node"))
+        check("input 仍然保留", "input" in loader and "input_order" in loader)
     finally:
         await client.close()
 

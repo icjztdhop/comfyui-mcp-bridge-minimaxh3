@@ -437,10 +437,12 @@ def build_object_info() -> Dict[str, Any]:
     info: Dict[str, Any] = {}
     for name, cls in getattr(comfy_nodes, "NODE_CLASS_MAPPINGS", {}).items():
         entry: Dict[str, Any] = {}
+        raw_v1: Optional[Dict[str, Any]] = None
         if internal_base is not None and isinstance(cls, type) and issubclass(cls, internal_base):
             try:
                 v1 = cls.GET_NODE_INFO_V1()
                 if isinstance(v1, dict) and isinstance(v1.get("input"), dict):
+                    raw_v1 = v1
                     entry["input"] = v1["input"]
                     order = v1.get("input_order")
                     entry["input_order"] = (
@@ -466,9 +468,41 @@ def build_object_info() -> Dict[str, Any]:
                 if isinstance(input_types.get(section), dict)
             }
         if entry.get("input"):
+            _fill_outputs(entry, cls, raw_v1)
             info[name] = entry
 
     return info
+
+
+def _fill_outputs(
+    entry: Dict[str, Any], cls: Any, raw_v1: Optional[Dict[str, Any]] = None
+) -> None:
+    """补上输出槽位信息。
+
+    UI→API 转换只要 ``input`` 就够，但**图校验要看输出**：
+    ``["1", 2]`` 这个引用合不合法，取决于节点到底有几个输出。
+    少了这一层，插件内校验会得出「CheckpointLoaderSimple 只有 0 个输出」
+    这种荒谬结论，而同样的图在 stdio 版（走 HTTP 拿原生 object_info）却正常。
+
+    两条来源：V3 节点的 ``GET_NODE_INFO_V1()`` 里本来就有，
+    传统节点则读 ``RETURN_TYPES`` / ``RETURN_NAMES`` / ``OUTPUT_NODE``。
+    """
+    source = raw_v1 or {}
+    outputs = source.get("output")
+    if outputs is None:
+        outputs = getattr(cls, "RETURN_TYPES", []) or []
+    entry["output"] = list(outputs)
+
+    names = source.get("output_name")
+    if names is None:
+        names = getattr(cls, "RETURN_NAMES", None)
+    entry["output_name"] = list(names) if names else list(entry["output"])
+
+    entry["output_node"] = bool(
+        source.get("output_node", getattr(cls, "OUTPUT_NODE", False))
+    )
+    if "output_is_list" in source:
+        entry["output_is_list"] = source["output_is_list"]
 
 
 def to_api_prompt(
