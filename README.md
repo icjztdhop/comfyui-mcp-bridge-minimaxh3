@@ -512,6 +512,25 @@ python tests/test_routes.py       # 15 项（需要 aiohttp，本地没装会自
 > 这样测试里能直接 `from comfyui_mcp_bridge.ports import ...`，
 > 不用把生产代码的相对导入改成绝对导入。
 
+### 端到端冒烟（要真 ComfyUI + 真权重）
+
+上面四组测试里的 ComfyUI 是假的——逻辑对不代表接上真东西能用。要验这一层：
+
+```bash
+export COMFY_URL=http://127.0.0.1:8188
+python tools/e2e_smoke.py list           # 真 MCP 握手 + 列工具 + 打印端口表
+python tools/e2e_smoke.py run            # 真跑一次生成，产物落 tools/outputs/
+```
+
+它会真的起 `mcp_server.py` 子进程、真的握手、真的上传图片、真的等 GPU 出片。
+换个工具或换批图：`--tool my_tool --images 2 --duration 3`；
+想把某个权重临时换掉（比如省磁盘的 int8 VAE）：
+
+```bash
+python tools/e2e_smoke.py run --via escape \
+  --override "119.vae_name=minimax_h3_video_vae_int8_convrot.safetensors"
+```
+
 ---
 
 ## 协议细节
