@@ -49,7 +49,10 @@ import logging
 import mimetypes
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
@@ -100,6 +103,13 @@ class Config:
         ).strip().lower()
         self.tool_prefix = os.environ.get("COMFY_MCP_TOOL_PREFIX") or ""
         self.refresh_ttl = float(_env_int("COMFY_MCP_REFRESH_TTL", 10))
+        # 系统代理默认**不**生效：ComfyUI 常挂在非标准端口（8188 经 frp 转发），
+        # 一旦被 http_proxy 劫持，表现为 "Empty reply from server" / 连上但 0 字节，
+        # 排查起来极费时间。要显式走代理，宁可单独给 COMFY_PROXY。
+        self.trust_env = _env_flag("COMFY_HTTP_TRUST_ENV", False)
+        self.proxy = (os.environ.get("COMFY_PROXY") or "").strip() or None
+        # 视频产物没法直接给模型「看」，截一张首帧当封面内联回去
+        self.video_poster = _env_flag("COMFY_MCP_VIDEO_POSTER", True)
 
     @property
     def comfy_is_local(self) -> bool:
@@ -197,11 +207,23 @@ class ComfyClient:
 
     async def client(self) -> httpx.AsyncClient:
         if self._client is None:
-            self._client = httpx.AsyncClient(
-                base_url=self.config.comfy_url,
-                timeout=httpx.Timeout(60.0, read=120.0),
-                follow_redirects=True,
-            )
+            kwargs: Dict[str, Any] = {
+                "base_url": self.config.comfy_url,
+                "timeout": httpx.Timeout(60.0, read=120.0),
+                "follow_redirects": True,
+                # trust_env=False：不吃 http_proxy/https_proxy，否则本机全局代理会
+                # 劫持 ComfyUI 的非标准端口（frp 转发的 8188）。
+                "trust_env": self.config.trust_env,
+            }
+            if self.config.proxy:
+                kwargs["proxy"] = self.config.proxy
+            try:
+                self._client = httpx.AsyncClient(**kwargs)
+            except TypeError:
+                # httpx < 0.26 用 proxies=，没有 proxy= 这个关键字
+                if "proxy" in kwargs:
+                    kwargs["proxies"] = kwargs.pop("proxy")
+                self._client = httpx.AsyncClient(**kwargs)
         return self._client
 
     async def close(self) -> None:
@@ -212,10 +234,22 @@ class ComfyClient:
     # -------------------------------------------------------------- primitives
 
     def _explain_connection_error(self, exc: Exception) -> ComfyError:
-        return ComfyError(
+        text = (
             f"连不上 ComfyUI（{self.config.comfy_url}）: {exc}。"
             "请确认 ComfyUI 正在运行、地址正确，并且已经装好 comfyui-mcp-bridge 插件。"
         )
+        if isinstance(exc, (httpx.RemoteProtocolError, httpx.ReadError)) or "Empty reply" in str(exc):
+            text += (
+                " 这类『连上但立刻断开』的现象九成是本机代理劫持了非标准端口："
+                "该服务器默认不吃系统代理（COMFY_HTTP_TRUST_ENV=0）；"
+                "如果确实要走代理，请显式设置 COMFY_PROXY=http://127.0.0.1:7897。"
+            )
+        elif self.config.trust_env:
+            text += (
+                " 当前 COMFY_HTTP_TRUST_ENV=1，请求会经过环境变量里的代理；"
+                "如果代理并不覆盖该地址，请改成 0 再试。"
+            )
+        return ComfyError(text)
 
     async def get_json(self, path: str, **params: Any) -> Any:
         client = await self.client()
@@ -543,21 +577,71 @@ def parse_history_outputs(entry: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+class WaitTimeout(ComfyError):
+    """等结果超时。任务本身通常还在跑，所以带上 prompt_id 好让模型接着查。"""
+
+    def __init__(self, prompt_id: str, waited: float, status: str = "") -> None:
+        self.prompt_id = prompt_id
+        self.waited = waited
+        self.status = status
+        message = (
+            f"等了 {waited:.0f} 秒还没出结果（prompt_id={prompt_id}）。"
+            f"任务大概率还在跑：用 comfy_wait(prompt_id=\"{prompt_id}\") 继续等，"
+            "或用 comfy_result 看一眼中间状态；**不要重新提交**，否则会白算一遍。"
+        )
+        if status:
+            message += f" 最后一次看到的队列状态：{status}。"
+        super().__init__(message)
+
+
 async def wait_for_result(
-    client: ComfyClient, prompt_id: str, timeout: float, interval: float = 1.0
+    client: ComfyClient,
+    prompt_id: str,
+    timeout: float,
+    interval: float = 1.0,
+    on_tick: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    deadline = time.time() + timeout
+    """轮询 history 直到完成。
+
+    ``on_tick(elapsed, status_text)`` 可选，用来把「还在跑」这件事回传给客户端
+    （MCP 进度通知 / stderr 日志），长视频生成时尤其需要。
+    """
+    started = time.time()
+    deadline = started + timeout
+    last_status = ""
     while time.time() < deadline:
         entry = await client.history(prompt_id)
         if entry:
             parsed = parse_history_outputs(entry)
             if parsed["completed"] or parsed["error"]:
                 return parsed
+        if on_tick is not None:
+            try:
+                last_status = await _queue_hint(client, prompt_id)
+                await on_tick(time.time() - started, last_status)
+            except Exception:  # noqa: BLE001 - 进度只是锦上添花，不能影响主流程
+                pass
         await asyncio.sleep(interval)
-    raise ComfyError(
-        f"等了 {timeout:.0f} 秒还没完成（prompt_id={prompt_id}）。"
-        f"任务可能还在跑，稍后用 comfy_result 查询这个 prompt_id 即可，不用重新提交。"
-    )
+    raise WaitTimeout(prompt_id, time.time() - started, last_status)
+
+
+async def _queue_hint(client: ComfyClient, prompt_id: str) -> str:
+    """一句话描述这个任务在队列里的处境。"""
+    try:
+        data = await client.queue_status()
+    except ComfyError:
+        return ""
+    running = data.get("queue_running") or []
+    pending = data.get("queue_pending") or []
+    if any(
+        isinstance(item, (list, tuple)) and len(item) > 1 and item[1] == prompt_id
+        for item in running
+    ):
+        return "正在执行"
+    for index, item in enumerate(pending):
+        if isinstance(item, (list, tuple)) and len(item) > 1 and item[1] == prompt_id:
+            return f"排队中，前面还有 {index} 个任务"
+    return ""
 
 
 async def collect_artifacts(
@@ -620,10 +704,119 @@ async def collect_artifacts(
                 )
                 inline_budget -= 1
                 record["inlined"] = True
+            elif inline_budget > 0 and item["kind"] == "video" and config.video_poster:
+                # 视频没法直接给模型看，截首帧内联回去，模型才能判断画面对不对
+                poster = extract_video_poster(raw, item["filename"])
+                if poster is not None:
+                    inline.append(
+                        types.ImageContent(
+                            type="image",
+                            data=base64.b64encode(poster).decode("ascii"),
+                            mimeType="image/jpeg",
+                        )
+                    )
+                    inline_budget -= 1
+                    record["poster_inlined"] = True
+                else:
+                    # 别静默：抽不到首帧时告诉用户为什么，否则会以为功能没做
+                    record["poster_error"] = (
+                        "没抽出视频首帧封面（没找到可用的 ffmpeg，"
+                        "或 ffmpeg 是个跑不起来的占位符）。"
+                        "装上 ffmpeg 并确保 `ffmpeg -version` 能跑，就会自动带上预览图。"
+                    )
 
         enriched.append(record)
 
     return enriched, inline
+
+
+def _ffmpeg_candidates() -> List[str]:
+    """列出可能可用的 ffmpeg 路径，好的排前面。
+
+    为什么要扫 PATH 而不是只用 ``shutil.which``：Windows 上 WinGet / Microsoft Store
+    安装的 ffmpeg 会在 ``Links\\ffmpeg.EXE`` 放一个 **0 字节的 app-alias 占位符**，
+    它只在 cmd/PowerShell 里能被解析，直接 CreateProcess 会抛
+    ``OSError: [WinError 193] 不是有效的 Win32 应用程序``。``shutil.which`` 恰好会
+    把这个占位符当答案返回，于是抽帧永远「静默失败」。这里把 0 字节的跳过，
+    再多给几个真实安装路径做兜底。
+    """
+    seen: List[str] = []
+
+    def add(path: Optional[str]) -> None:
+        if path and path not in seen:
+            seen.append(path)
+
+    add(shutil.which("ffmpeg"))
+    for directory in (os.environ.get("PATH") or "").split(os.pathsep):
+        if not directory:
+            continue
+        for name in ("ffmpeg.exe", "ffmpeg"):
+            candidate = os.path.join(directory, name)
+            if os.path.isfile(candidate):
+                add(candidate)
+    # WinGet 包目录里真正的 exe（Links 只是壳）
+    local = os.environ.get("LOCALAPPDATA") or ""
+    if local:
+        packages = os.path.join(local, "Microsoft", "WinGet", "Packages")
+        if os.path.isdir(packages):
+            for root, _dirs, files in os.walk(packages):
+                if "ffmpeg.exe" in files and os.sep + "bin" in root:
+                    add(os.path.join(root, "ffmpeg.exe"))
+
+    usable: List[str] = []
+    for path in seen:
+        try:
+            if os.path.getsize(path) == 0:  # app-alias 占位符，跑不起来
+                continue
+        except OSError:
+            continue
+        usable.append(path)
+    # 全是被跳过的坏候选时，也别直接判死，让调用方自己去试
+    return usable or seen
+
+
+def extract_video_poster(raw: bytes, filename: str) -> Optional[bytes]:
+    """用 ffmpeg 抽一帧当封面。抽不到就返回 None（不影响主流程）。"""
+    candidates = _ffmpeg_candidates()
+    if not candidates:
+        return None
+    suffix = os.path.splitext(filename or "")[1].lower() or ".mp4"
+    tmp_dir = tempfile.mkdtemp(prefix="comfy_mcp_poster_")
+    src = os.path.join(tmp_dir, "in" + suffix)
+    dst = os.path.join(tmp_dir, "poster.jpg")
+    try:
+        with open(src, "wb") as handle:
+            handle.write(raw)
+        for ffmpeg in candidates:
+            try:
+                proc = subprocess.run(  # noqa: S603 - 参数固定，无用户可控 shell
+                    [
+                        ffmpeg,
+                        "-y",
+                        "-loglevel",
+                        "error",
+                        "-i",
+                        src,
+                        "-frames:v",
+                        "1",
+                        "-vf",
+                        "scale='min(768,iw)':-2",
+                        dst,
+                    ],
+                    capture_output=True,
+                    timeout=90,
+                )
+            except (OSError, subprocess.SubprocessError):
+                # WinError 193 / 占位符 / 超时：换下一个候选
+                continue
+            if proc.returncode == 0 and os.path.isfile(dst):
+                with open(dst, "rb") as handle:
+                    return handle.read()
+        return None
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def summarize_run(
@@ -647,8 +840,12 @@ def summarize_run(
                 bits.append(f"{item['size'] / 1024:.0f} KB")
             if item.get("download_error"):
                 bits.append(f"（下载失败: {item['download_error']}）")
+            if item.get("poster_inlined"):
+                bits.append("（已内联首帧预览）")
             lines.append("  ".join(bits))
             lines.append(f"    在线查看: {item['view_url']}")
+            if item.get("poster_error"):
+                lines.append(f"    ⚠️ {item['poster_error']}")
     for note in notes:
         lines.append(f"ℹ️ {note}")
     if result.get("status") and result["status"] not in ("success",):
@@ -665,6 +862,7 @@ async def run_workflow_tool(
     overrides: Optional[Dict[str, Any]] = None,
     wait: bool = True,
     timeout: Optional[float] = None,
+    on_tick: Optional[Any] = None,
 ) -> List[types.ContentBlock]:
     """跑一张工作流：编译 → 入队 → 等结果 → 取产物。"""
     started = time.time()
@@ -692,14 +890,32 @@ async def run_workflow_tool(
                 type="text",
                 text=(
                     f"已提交 {tool_label}，prompt_id={prompt_id}。"
-                    f"用 comfy_result 查询这个 prompt_id 取结果。"
+                    f"用 comfy_wait(prompt_id=\"{prompt_id}\") 等它跑完并取产物，"
+                    "或用 comfy_result 只看中间状态。"
                 ),
             )
         ]
 
-    result = await wait_for_result(
-        client, prompt_id, timeout if timeout is not None else config.timeout
-    )
+    try:
+        result = await wait_for_result(
+            client,
+            prompt_id,
+            timeout if timeout is not None else config.timeout,
+            on_tick=on_tick,
+        )
+    except WaitTimeout as exc:
+        # 超时不等于失败：任务还在 GPU 上跑，重提交会白算一遍，所以这里返回正常结果。
+        return [
+            types.TextContent(
+                type="text",
+                text=(
+                    f"⏳ {tool_label} 还在跑（已等 {exc.waited:.0f} 秒，prompt_id={prompt_id}）。"
+                    f"{('当前状态：' + exc.status + '。') if exc.status else ''}\n"
+                    f"接着用 comfy_wait(prompt_id=\"{prompt_id}\") 等结果，"
+                    "不要重新提交。"
+                ),
+            )
+        ]
     if result.get("error"):
         raise ComfyError(
             f"{tool_label} 执行失败（prompt_id={prompt_id}）: {result['error']}"
@@ -877,6 +1093,25 @@ BUILTIN_TOOLS: List[types.Tool] = [
         },
     ),
     types.Tool(
+        name="comfy_wait",
+        description=(
+            "阻塞等待一个已提交任务并取回产物。视频这类几分钟才出结果的任务，"
+            "先用 wait=false 提交、再反复调本工具长等，比一次性默认等待更稳。"
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "prompt_id": {"type": "string", "description": "comfy_run/workflow 工具返回的任务 id。"},
+                "timeout": {
+                    "type": "number",
+                    "description": "本次最长等待秒数，默认取 COMFY_MCP_TIMEOUT（900）。",
+                },
+            },
+            "required": ["prompt_id"],
+            "additionalProperties": False,
+        },
+    ),
+    types.Tool(
         name="comfy_queue_status",
         description="看 ComfyUI 当前队列：正在跑什么、排了几个。",
         inputSchema={"type": "object", "properties": {}, "additionalProperties": False},
@@ -933,6 +1168,30 @@ def build_server(client: ComfyClient, config: Config) -> Tuple[Server, WorkflowR
             await session.send_tool_list_changed()
         except Exception:  # noqa: BLE001
             pass  # 客户端不支持这个通知就算了，不影响功能
+
+    # 长任务（视频几分钟起步）必须让客户端知道「还在跑」，否则用户只看到卡住。
+    # total 用当前这次等待的上限：语义是「已等 62 / 最多等 900 秒」，进度条才有意义；
+    # 纯 elapsed 配 None 的话大多数客户端只显示转圈，看不出还剩多久。
+    tick_state = {"last": 0.0, "limit": config.timeout}
+
+    async def progress_tick(elapsed: float, status: str) -> None:
+        if elapsed - tick_state["last"] < 5:
+            return
+        tick_state["last"] = elapsed
+        limit = tick_state["limit"] or 0.0
+        message = f"已等待 {elapsed:.0f} 秒"
+        if limit:
+            message += f" / 上限 {limit:.0f} 秒"
+        if status:
+            message += f" · {status}"
+        logger.info("[MCP] %s", message)
+        session = session_holder.get("session")
+        if session is None:
+            return
+        try:
+            await session.report_progress(elapsed, limit or None, message)
+        except Exception:  # noqa: BLE001 - 客户端没开进度提示就算了
+            pass
 
     async def handle_list_tools() -> List[types.Tool]:
         await registry.refresh()
@@ -1111,6 +1370,36 @@ def build_server(client: ComfyClient, config: Config) -> Tuple[Server, WorkflowR
             blocks.extend(inline)
             return blocks
 
+        if name == "comfy_wait":
+            prompt_id = str(args["prompt_id"])
+            limit = float(args["timeout"]) if args.get("timeout") else config.timeout
+            tick_state["limit"] = limit
+            try:
+                parsed = await wait_for_result(
+                    client, prompt_id, limit, on_tick=progress_tick
+                )
+            except WaitTimeout as exc:
+                return _text(
+                    f"⏳ 仍在执行（已等 {exc.waited:.0f} 秒，prompt_id={prompt_id}）。"
+                    f"{('当前状态：' + exc.status + '。') if exc.status else ''}"
+                    "继续调 comfy_wait 或稍后用 comfy_result 取结果。"
+                )
+            if parsed.get("error"):
+                raise ComfyError(f"任务失败: {parsed['error']}")
+            artifacts, inline_blocks = await collect_artifacts(
+                client, config, prompt_id, parsed["artifacts"]
+            )
+            blocks: List[types.ContentBlock] = [
+                types.TextContent(
+                    type="text",
+                    text=summarize_run(
+                        f"任务 {prompt_id}", prompt_id, parsed, artifacts, [], 0.0
+                    ),
+                )
+            ]
+            blocks.extend(inline_blocks)
+            return blocks
+
         if name == "comfy_run_workflow":
             workflow_ref = str(args["workflow"])
             inline = workflow_ref.lstrip().startswith("{")
@@ -1130,6 +1419,9 @@ def build_server(client: ComfyClient, config: Config) -> Tuple[Server, WorkflowR
                     # 没在缓存里（比如界面里刚存的），现问一次
                     entry = await client.describe_workflow(workflow_ref)
                     entry.setdefault("workflow", workflow_ref)
+            tick_state["limit"] = (
+                float(args["timeout"]) if args.get("timeout") else config.timeout
+            )
             return await run_workflow_tool(
                 client,
                 config,
@@ -1139,6 +1431,7 @@ def build_server(client: ComfyClient, config: Config) -> Tuple[Server, WorkflowR
                 overrides=dict(args.get("overrides") or {}),
                 wait=args.get("wait", True) is not False,
                 timeout=float(args["timeout"]) if args.get("timeout") else None,
+                on_tick=progress_tick,
             )
 
         # ------------------------------------------------ 动态工作流工具
@@ -1151,8 +1444,9 @@ def build_server(client: ComfyClient, config: Config) -> Tuple[Server, WorkflowR
             available = sorted(BUILTIN_TOOL_NAMES | set(registry._tools))  # noqa: SLF001
             raise ComfyError(f"没有叫 '{name}' 的工具。当前可用: {available}")
 
+        tick_state["limit"] = config.timeout
         return await run_workflow_tool(
-            client, config, entry, args, tool_label=f"工具 {name}"
+            client, config, entry, args, tool_label=f"工具 {name}", on_tick=progress_tick
         )
 
     # ------------------------------------------------------------ 版本适配接线
