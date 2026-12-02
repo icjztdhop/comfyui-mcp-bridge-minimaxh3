@@ -408,30 +408,66 @@ def _valid_input_names(spec: Dict[str, Any]) -> set:
 
 
 def build_object_info() -> Dict[str, Any]:
-    """在 ComfyUI 进程内从 NODE_CLASS_MAPPINGS 生成 object_info（只取 input 部分）。"""
+    """在 ComfyUI 进程内生成 object_info（只取 input / input_order）。
+
+    两条路都要走通，否则「界面里存的工作流」会静默丢参数：
+
+    * **V3 节点**（``io.ComfyNode`` 子类，ComfyUI 0.3x 起的内置节点大量改成这种）
+      只有 ``GET_SCHEMA()``，没有 ``INPUT_TYPES()``，必须用 ComfyUI 自己的
+      ``GET_NODE_INFO_V1()`` 翻译成 V1 结构，否则这些节点会整块缺席。
+    * **传统节点**（包括本插件的 6 个 MCP 节点）继续读 ``INPUT_TYPES()``。
+
+    为什么重要：UI 格式工作流里，``widgets_values`` 有时只有一个纯列表，
+    没有 ``widgets_values_named``。此时只能靠 object_info 的顺序把值映射回名字，
+    缺一个节点就等于那一整块参数被丢掉——编译出来的图看着正常、参数却全是默认值。
+    """
     try:
         import nodes as comfy_nodes  # type: ignore
     except Exception:  # pragma: no cover - 只在 ComfyUI 里可用
         return {}
 
+    internal_base = None
+    try:
+        from comfy_api.internal import _ComfyNodeInternal  # type: ignore
+
+        internal_base = _ComfyNodeInternal
+    except Exception:  # noqa: BLE001 - 老版本 ComfyUI 没有这层
+        internal_base = None
+
     info: Dict[str, Any] = {}
     for name, cls in getattr(comfy_nodes, "NODE_CLASS_MAPPINGS", {}).items():
-        try:
-            input_types = cls.INPUT_TYPES()
-        except Exception:
-            continue
-        entry: Dict[str, Any] = {"input": {}}
-        for section in ("required", "optional"):
-            section_spec = input_types.get(section)
-            if isinstance(section_spec, dict):
-                entry["input"][section] = section_spec
-        order = {}
-        for section in ("required", "optional"):
-            section_spec = input_types.get(section)
-            if isinstance(section_spec, dict):
-                order[section] = list(section_spec.keys())
-        entry["input_order"] = order
-        info[name] = entry
+        entry: Dict[str, Any] = {}
+        if internal_base is not None and isinstance(cls, type) and issubclass(cls, internal_base):
+            try:
+                v1 = cls.GET_NODE_INFO_V1()
+                if isinstance(v1, dict) and isinstance(v1.get("input"), dict):
+                    entry["input"] = v1["input"]
+                    order = v1.get("input_order")
+                    entry["input_order"] = (
+                        order
+                        if isinstance(order, dict)
+                        else {key: list(value.keys()) for key, value in v1["input"].items()}
+                    )
+            except Exception:  # noqa: BLE001
+                entry = {}
+        elif hasattr(cls, "INPUT_TYPES"):
+            try:
+                input_types = cls.INPUT_TYPES()
+            except Exception:  # noqa: BLE001
+                continue
+            entry["input"] = {
+                section: input_types[section]
+                for section in ("required", "optional")
+                if isinstance(input_types.get(section), dict)
+            }
+            entry["input_order"] = {
+                section: list(input_types[section].keys())
+                for section in ("required", "optional")
+                if isinstance(input_types.get(section), dict)
+            }
+        if entry.get("input"):
+            info[name] = entry
+
     return info
 
 

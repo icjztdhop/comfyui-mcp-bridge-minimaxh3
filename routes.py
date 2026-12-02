@@ -27,7 +27,15 @@ from aiohttp import web
 
 from . import media
 from .graph_convert import ConversionError, build_object_info
-from .ports import PortError, WorkflowSpec, apply_inputs, scan_workflow
+from .ports import (
+    MANIFEST_NODE,
+    PortError,
+    WorkflowSpec,
+    _sanitize_tool_name,
+    apply_inputs,
+    scan_workflow,
+    unwrap_workflow,
+)
 
 logger = logging.getLogger("comfyui_mcp_bridge")
 
@@ -141,10 +149,56 @@ def _load_json_file(path: str) -> Any:
         return json.load(handle)
 
 
+def _peek_tool_name(workflow: Any) -> str:
+    """廉价地读出工作流里 ``MCPWorkflowInput`` 声明的工具名。
+
+    只翻 JSON 找那一个节点、不扫全图、不要 ``object_info``，所以可以放心
+    在一堆候选文件上逐个试。找不到（或没有清单节点）就返回空串。
+
+    存在意义：工具名（``minimax_h3_ref2v``）和工作流文件名（``MiniMax_H3_mcp``）
+    本来就是两回事，用户从 ``tools/list`` 里抄到的是前者。按名字回填时如果只认
+    文件名，就会得到一个「明明列出来了却说找不到」的 404。
+    """
+    if not isinstance(workflow, dict):
+        return ""
+    try:
+        raw = unwrap_workflow(workflow)
+    except Exception:  # noqa: BLE001 - 结构不认识就当作没工具名
+        return ""
+    if not isinstance(raw, dict):
+        return ""
+
+    # UI 格式：nodes[].widgets_values（list 位置化 / dict 命名式）
+    for node in raw.get("nodes") or []:
+        if not isinstance(node, dict) or node.get("type") != MANIFEST_NODE:
+            continue
+        widgets = node.get("widgets_values")
+        if isinstance(widgets, list) and widgets and isinstance(widgets[0], str):
+            return _sanitize_tool_name(widgets[0])
+        if isinstance(widgets, dict):
+            for key in ("tool_name", "name"):
+                if isinstance(widgets.get(key), str):
+                    return _sanitize_tool_name(widgets[key])
+        inputs = node.get("inputs") or {}
+        if isinstance(inputs, dict) and isinstance(inputs.get("tool_name"), str):
+            return _sanitize_tool_name(inputs["tool_name"])
+
+    # API 格式：{node_id: {class_type, inputs}}
+    for node in raw.values():
+        if not isinstance(node, dict) or node.get("class_type") != MANIFEST_NODE:
+            continue
+        inputs = node.get("inputs") or {}
+        if isinstance(inputs, dict) and isinstance(inputs.get("tool_name"), str):
+            return _sanitize_tool_name(inputs["tool_name"])
+    return ""
+
+
 def resolve_workflow(reference: Any) -> Tuple[Dict[str, Any], str]:
     """把 workflow 参数解析成 ``(工作流字典, 名称)``。
 
-    ``reference`` 可以是：工作流名 / 文件路径 / 内联 JSON 字符串 / 内联 dict。
+    ``reference`` 可以是：工作流名 / **工具名** / 文件路径 / 内联 JSON / 内联 dict。
+    工具名和文件名通常不一样（``minimax_h3_ref2v`` vs ``MiniMax_H3_mcp``），
+    两个都认，省得用户对着 ``tools/list`` 里的名字 404。
     """
     if isinstance(reference, dict):
         return reference, "inline"
@@ -161,19 +215,34 @@ def resolve_workflow(reference: Any) -> Tuple[Dict[str, Any], str]:
         except json.JSONDecodeError as exc:
             raise PortError(f"内联工作流 JSON 解析失败: {exc}") from exc
 
-    # 已注册的名字
+    # 已注册的名字（文件名 / 文件名去掉目录）
     candidate = text[:-5] if text.lower().endswith(".json") else text
     for name, path in _iter_workflow_files():
         if name == candidate or os.path.basename(name) == candidate:
             return _load_json_file(path), name
 
+    # 工具名
+    for name, path in _iter_workflow_files():
+        try:
+            workflow = _load_json_file(path)
+        except Exception:  # noqa: BLE001 - 坏文件不该挡住别的候选
+            continue
+        if _peek_tool_name(workflow) == candidate:
+            return workflow, name
+
     # 直接给的文件路径
     if os.path.isfile(text):
         return _load_json_file(text), os.path.splitext(os.path.basename(text))[0]
 
-    available = [name for name, _ in _iter_workflow_files()]
+    entries = []
+    for name, path in _iter_workflow_files():
+        try:
+            tool_name = _peek_tool_name(_load_json_file(path))
+        except Exception:  # noqa: BLE001
+            tool_name = ""
+        entries.append(f"{name}（工具名 {tool_name}）" if tool_name else name)
     raise PortError(
-        f"找不到工作流 '{text}'。已注册: {available or '（空）'}。"
+        f"找不到工作流 '{text}'。已注册: {entries or '（空）'}。"
         f"搜索路径: {workflow_dirs()}"
     )
 
@@ -229,6 +298,7 @@ def register(routes: web.RouteTableDef) -> None:
                     "register-workflow",
                     "ui-to-api",
                     "dotted-dynamic-inputs",
+                    "prune-optional-ports",
                 ],
             }
         )
@@ -346,6 +416,7 @@ def register(routes: web.RouteTableDef) -> None:
                 values=body.get("inputs") or {},
                 overrides=body.get("overrides") or {},
                 strict=bool(body.get("strict", True)),
+                prune_optional=bool(body.get("prune_optional", True)),
             )
         except (ConversionError, PortError) as exc:
             return _err(str(exc))
@@ -419,6 +490,7 @@ def register(routes: web.RouteTableDef) -> None:
                 values=body.get("inputs") or {},
                 overrides=body.get("overrides") or {},
                 strict=bool(body.get("strict", True)),
+                prune_optional=bool(body.get("prune_optional", True)),
             )
         except (ConversionError, PortError) as exc:
             return _err(str(exc))

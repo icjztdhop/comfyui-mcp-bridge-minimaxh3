@@ -143,6 +143,10 @@ class WorkflowSpec:
                 desc_parts.append(port.description)
             if port.kind == "image":
                 desc_parts.append(_IMAGE_HINT)
+                if not port.required:
+                    desc_parts.append(
+                        "可选：不传就把这条参考支路从图里摘掉（等同于没有这张参考图）。"
+                    )
             if port.default not in (None, ""):
                 desc_parts.append(f"默认值: {port.default!r}")
             if desc_parts:
@@ -356,6 +360,7 @@ def apply_inputs(
     values: Optional[Dict[str, Any]] = None,
     overrides: Optional[Dict[str, Any]] = None,
     strict: bool = True,
+    prune_optional: bool = True,
 ) -> Tuple[Dict[str, Any], List[str]]:
     """把参数注入到 API prompt 的副本上。
 
@@ -368,6 +373,11 @@ def apply_inputs(
         用于工作流里没设端口的参数（比如临时改某个 LoRA 强度）。
     strict:
         True 时遇到未知端口名 / 缺必填端口 / override 打空就报错；False 时只记 notes。
+    prune_optional:
+        True 时，**可选图片端口没传值就把那条支路从图里摘掉**（断开下游连线并删掉端口
+        节点）。参考图这类输入「少一张」和「给一张空白图」是完全不同的语义，摘掉才是
+        用户想要的：模型不传 ref_image_5，就真的只用 4 张参考图，而不是塞一张全黑图
+        去污染条件。
 
     Notes
     -----
@@ -429,7 +439,43 @@ def apply_inputs(
                 raise PortError(message)
             notes.append(message)
 
+    if prune_optional:
+        for port in spec.ports:
+            if port.required or port.kind != "image":
+                continue
+            if not _is_blank(values.get(port.name)):
+                continue
+            removed = _prune_branch(prompt, port.node_id)
+            if removed:
+                notes.append(
+                    f"可选端口 '{port.name}' 没传值，已把这条参考支路从图里摘掉"
+                    f"（断开 {removed} 处连线）"
+                )
+
     return prompt, notes
+
+
+def _prune_branch(prompt: Dict[str, Any], node_id: str) -> int:
+    """删掉一个端口节点，并断开所有指向它的连线，返回断开的连线数。"""
+    key = str(node_id)
+    if key not in prompt:
+        return 0
+    prompt.pop(key, None)
+    removed = 0
+    for node in prompt.values():
+        inputs = node.get("inputs")
+        if not isinstance(inputs, dict):
+            continue
+        for name in list(inputs.keys()):
+            value = inputs[name]
+            if (
+                isinstance(value, (list, tuple))
+                and len(value) == 2
+                and str(value[0]) == key
+            ):
+                del inputs[name]
+                removed += 1
+    return removed
 
 
 def _is_blank(value: Any) -> bool:
