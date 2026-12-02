@@ -200,14 +200,19 @@ async def queue_status(args: Dict[str, Any]) -> ToolResult:
     from server import PromptServer  # type: ignore
 
     queue = PromptServer.instance.prompt_queue
-    running = queue.get_running_queue()
-    pending = queue.get_current_queue()
+    # 不同版本的方法名不一样：这里只用 get_current_queue()，它一直返回
+    # (running, pending) 两个列表。新版本另有 get_running_queue()，但旧版没有。
+    try:
+        running, pending = queue.get_current_queue()
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise ToolError(f"读不到队列（ComfyUI 版本差异）：{exc}") from exc
 
     lines = [f"正在跑 {len(running)} 个，排队 {len(pending)} 个"]
-    for number, prompt_id, prompt, extra, outputs in running:
-        lines.append(f"  ▶ #{number} {prompt_id}")
-    for number, prompt_id, prompt, extra, outputs in pending:
-        lines.append(f"  ⏳ #{number} {prompt_id}")
+    for label, items in (("▶", running), ("⏳", pending)):
+        for item in items:
+            num = item[0] if len(item) > 0 else "?"
+            pid = item[1] if len(item) > 1 else "?"
+            lines.append(f"  {label} #{num} {pid}")
     if not running and not pending:
         lines.append("队列空闲。")
     return ToolResult("\n".join(lines))
