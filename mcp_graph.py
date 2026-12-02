@@ -1234,3 +1234,54 @@ def extract_error(status: Any) -> Optional[Dict[str, Any]]:
             "traceback": (payload.get("traceback") or [])[-12:],
         }
     return None
+
+# ------------------------------------------------------------------ 呈现
+# 校验结果怎么讲给人/agent 听：不只是念错误，还要给出下一步动作。
+# 放这里是因为 stdio 版和 HTTP 版都要用同一套话术。
+
+
+def missing_input_hints(errors: List[str]) -> List[str]:
+    """从错误里凑几条"接下来该干什么"，比只念错误有用。"""
+    hints: List[str] = []
+    joined = "\n".join(errors)
+    if "不在可选项里" in joined or "这个模型文件" in joined:
+        hints.append(
+            "枚举值不对：用 comfy_node_schema 看该字段的 options；"
+            "模型文件用 comfy_list_models(query=..., kind=...) 查真实文件名；"
+            "图片文件用 comfy_list_input_images 确认真实名字。"
+        )
+    if "这个节点" in joined:
+        hints.append("节点名不存在：先 comfy_node_catalog(query=...) 搜一下正确名字。")
+    if "必填输入没连也没给值" in joined:
+        hints.append(
+            "必填输入没接：要么连一条线（[来源节点ID, 输出序号]），"
+            "要么写进 intentional_empty 明确声明留空。"
+        )
+    if "环" in joined:
+        hints.append("图里有环：ComfyUI 是 DAG，采样器输出不能再喂回它自己的输入。")
+    if not hints:
+        hints.append("按上面的错误逐条改；改完再调一次 comfy_validate_graph 确认。")
+    return hints
+
+
+def format_validation(report: Dict[str, Any], title: str = "图校验没通过") -> str:
+    errors = report.get("errors") or []
+    total = report.get("errors_total") or len(errors)
+    lines = [f"{title}（{total} 个错误）"]
+    if total > len(errors):
+        lines.append(f"  （只显示前 {len(errors)} 条，修完这些再看剩下的）")
+    for item in errors:
+        lines.append(f"  · {item}")
+    for item in report.get("warnings") or []:
+        lines.append(f"  ⚠️ {item}")
+    for item in report.get("infos") or []:
+        lines.append(f"  ℹ️ {item}")
+    stats = report.get("stats") or {}
+    if stats:
+        lines.append(
+            f"统计：{stats.get('nodes')} 节点 / {stats.get('links')} 连线 / "
+            f"{stats.get('classes')} 种节点类型"
+        )
+    for hint in missing_input_hints(errors):
+        lines.append(f"👉 {hint}")
+    return "\n".join(lines)

@@ -38,6 +38,16 @@ if PromptServer is not None:
             "[MCP Bridge] 控制面路由注册失败（节点仍可正常使用）: %s", exc, exc_info=True
         )
 
+# MCP over HTTP：把工具直接挂在 ComfyUI 自己的端口上，客户端只需一个 URL。
+# 单独 try：这条挂不上时，控制面和节点都还要能用。
+if PromptServer is not None and PromptServer.instance is not None:
+    try:
+        from .http_mcp import register as register_http_mcp
+
+        register_http_mcp(PromptServer.instance.routes)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[MCP Bridge] MCP HTTP 端点注册失败: %s", exc, exc_info=True)
+
 logger.info(
     "[MCP Bridge] 已注册 %d 个节点: %s",
     len(NODE_CLASS_MAPPINGS),
