@@ -60,6 +60,98 @@ def get_object_info() -> Dict[str, Any]:
     return _OBJECT_INFO_CACHE
 
 
+# ------------------------------------------------------------ 进度旁路捕获
+#
+# ComfyUI 在采样循环里发 `progress`（value/max/node/prompt_id）和
+# `executing`（当前节点）两种 websocket 事件（main.py:499 / execution.py:496）。
+# 插件就在进程内，包一层 PromptServer.send_sync 就能旁路拿到，不用让 MCP 侧
+# 去连 websocket（那样还得加依赖）。patch 失败就降级，不影响任何功能。
+
+_PROGRESS: Dict[str, Dict[str, Any]] = {}
+_PROGRESS_EVENTS = 40
+_PROGRESS_KEEP = 32
+
+
+def _record_progress(event: str, data: Any) -> None:
+    if not isinstance(data, dict):
+        return
+    prompt_id = data.get("prompt_id")
+    if not prompt_id:
+        return
+    slot = _PROGRESS.setdefault(str(prompt_id), {"events": []})
+    slot["updated"] = time.time()
+
+    if event == "executing":
+        node = data.get("node")
+        slot["node"] = node
+        if node is None:
+            slot["finished"] = True
+        slot["events"].append({"t": round(slot["updated"] % 100000, 2), "node": node})
+    elif event == "progress":
+        slot["node"] = data.get("node")
+        slot["value"] = data.get("value")
+        slot["max"] = data.get("max")
+        slot["events"].append(
+            {
+                "t": round(slot["updated"] % 100000, 2),
+                "node": data.get("node"),
+                "value": data.get("value"),
+                "max": data.get("max"),
+            }
+        )
+    else:
+        return
+
+    if len(slot["events"]) > _PROGRESS_EVENTS:
+        del slot["events"][: len(slot["events"]) - _PROGRESS_EVENTS]
+    if len(_PROGRESS) > _PROGRESS_KEEP:
+        for stale in sorted(_PROGRESS, key=lambda key: _PROGRESS[key].get("updated", 0))[
+            : len(_PROGRESS) - _PROGRESS_KEEP
+        ]:
+            _PROGRESS.pop(stale, None)
+
+
+def install_progress_spy() -> bool:
+    """包一层 send_sync 捕获进度事件。返回是否成功（失败只是没进度，不影响功能）。"""
+    try:
+        from server import PromptServer  # type: ignore
+
+        instance = getattr(PromptServer, "instance", None)
+        if instance is None:
+            return False
+        original = getattr(instance, "send_sync", None)
+        if original is None or getattr(original, "_mcp_spy", False):
+            return bool(original)
+
+        def send_sync(event, data, sid=None):  # noqa: ANN001
+            try:
+                _record_progress(event, data)
+            except Exception:  # noqa: BLE001 - 记录进度绝不能拖累主流程
+                pass
+            return original(event, data, sid)
+
+        send_sync._mcp_spy = True  # type: ignore[attr-defined]
+        instance.send_sync = send_sync  # type: ignore[assignment]
+        logger.info("[MCP Bridge] 已挂上进度旁路捕获")
+        return True
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("[MCP Bridge] 进度捕获不可用（不影响功能）: %s", exc)
+        return False
+
+
+def progress_snapshot(prompt_id: str) -> Dict[str, Any]:
+    slot = _PROGRESS.get(str(prompt_id)) or {}
+    return {
+        "prompt_id": prompt_id,
+        "known": bool(slot),
+        "node": slot.get("node"),
+        "value": slot.get("value"),
+        "max": slot.get("max"),
+        "finished": slot.get("finished", False),
+        "events": slot.get("events") or [],
+    }
+
+
 def _ok(payload: Dict[str, Any], status: int = 200) -> web.Response:
     return web.json_response({"ok": True, **payload}, status=status)
 
@@ -273,6 +365,9 @@ async def _read_json(request: web.Request) -> Dict[str, Any]:
 def register(routes: web.RouteTableDef) -> None:
     """把所有 /mcp 路由挂到给定的 RouteTableDef 上。"""
 
+    # 进度是"锦上添花"：捕获不到就只报等待秒数，不影响任何功能
+    install_progress_spy()
+
     @routes.get(f"{API_PREFIX}/ping")
     async def mcp_ping(_request: web.Request) -> web.Response:
         return _ok({"pong": True, "version": BRIDGE_VERSION})
@@ -299,9 +394,16 @@ def register(routes: web.RouteTableDef) -> None:
                     "ui-to-api",
                     "dotted-dynamic-inputs",
                     "prune-optional-ports",
+                    "progress",
                 ],
             }
         )
+
+    # ------------------------------------------------ 动态编排：进度
+
+    @routes.get(f"{API_PREFIX}/progress/{{prompt_id}}")
+    async def mcp_progress(request: web.Request) -> web.Response:
+        return _ok({"progress": progress_snapshot(request.match_info["prompt_id"])})
 
     @routes.get(f"{API_PREFIX}/workflows")
     async def mcp_list_workflows(request: web.Request) -> web.Response:

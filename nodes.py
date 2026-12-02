@@ -22,12 +22,18 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import re
 
 from . import media
 
 logger = logging.getLogger("comfyui_mcp_bridge")
 
 CATEGORY = "MCP"
+
+# 探针把 dump 出来的文件放这里（ComfyUI 的 output 目录下），
+# MCP 侧靠 subfolder 前缀区分「探针快照」和「真正的产物」。
+PROBE_SUBDIR = "mcp_probes"
 
 _NAME_TOOLTIP = "MCP 端口名。MCP 调用时用这个名字给该端口赋值，同一张工作流内必须唯一。"
 _INJECTED_TOOLTIP = "由 MCP 注入，手动填写时作为默认值。"
@@ -372,6 +378,238 @@ class MCPWorkflowInput:
         }
 
 
+def _probe_dir() -> str:
+    """探针快照的落盘目录（ComfyUI 的 output 目录下）。"""
+    try:
+        import folder_paths  # type: ignore
+
+        base = folder_paths.get_output_directory()
+    except Exception:  # noqa: BLE001 - 单测 / 非 ComfyUI 环境
+        import tempfile
+
+        base = os.path.join(tempfile.gettempdir(), "comfy_mcp_probes")
+    path = os.path.join(base, PROBE_SUBDIR)
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def _safe_label(label: str) -> str:
+    cleaned = re.sub(r"[^\w.-]+", "_", str(label or "probe")).strip("_")
+    return (cleaned or "probe")[:40]
+
+
+def _save_image_batch(value, label: str, max_images: int):
+    """IMAGE 批次 -> 若干 png。返回 ComfyUI 的 images 描述（history 会收录）。"""
+    import numpy as np
+    from PIL import Image
+
+    batch = value
+    if getattr(batch, "ndim", 0) == 3:
+        batch = batch.unsqueeze(0)
+    if getattr(batch, "ndim", 0) != 4:
+        raise ValueError(f"IMAGE 期望 4 维 (B,H,W,C)，实际 {tuple(batch.shape)}")
+
+    total = int(batch.shape[0])
+    saved = []
+    stats = {}
+    for index in range(min(total, max_images)):
+        frame = batch[index].detach().cpu().float()
+        if index == 0:
+            # 顺手给一组统计：agent 靠它判断"这帧是不是全黑/过曝"，比看图更省 token
+            stats = {
+                "min": round(float(frame.min()), 3),
+                "max": round(float(frame.max()), 3),
+                "mean": round(float(frame.mean()), 4),
+            }
+        array = np.clip(frame.numpy() * 255.0, 0, 255).astype(np.uint8)
+        if array.shape[-1] == 4:  # 丢掉 alpha，png 里也看得到
+            array = array[..., :3]
+        name = f"{_safe_label(label)}_{index:02d}.png"
+        Image.fromarray(array).save(os.path.join(_probe_dir(), name))
+        saved.append({"filename": name, "subfolder": PROBE_SUBDIR, "type": "output"})
+    return {
+        "kind": "image",
+        "shape": list(batch.shape),
+        "dtype": str(getattr(batch, "dtype", "?")),
+        **stats,
+        "images": saved,
+        "batch": total,
+        "shown": len(saved),
+    }
+
+
+def _save_audio(value, label: str):
+    """AUDIO dict -> wav。"""
+    import wave
+
+    import numpy as np
+
+    waveform = value.get("waveform")
+    rate = int(value.get("sample_rate") or 44100)
+    if waveform is None:
+        raise ValueError("AUDIO 缺少 waveform 字段")
+    data = waveform.detach().cpu().float().numpy()
+    if data.ndim == 3:  # (B, C, T) 只取第一条
+        data = data[0]
+    if data.ndim == 1:
+        data = data[None, :]
+    channels = int(data.shape[0])
+    frames = np.clip(data.T, -1.0, 1.0)
+    pcm = (frames * 32767.0).astype("<i2")
+
+    name = f"{_safe_label(label)}.wav"
+    with wave.open(os.path.join(_probe_dir(), name), "wb") as handle:
+        handle.setnchannels(channels)
+        handle.setsampwidth(2)
+        handle.setframerate(rate)
+        handle.writeframes(pcm.tobytes())
+    return {
+        "kind": "audio",
+        "filename": name,
+        "subfolder": PROBE_SUBDIR,
+        "type": "output",
+        "sample_rate": rate,
+        "channels": channels,
+        "seconds": round(float(data.shape[-1]) / max(rate, 1), 3),
+    }
+
+
+def _describe_latent(value) -> dict:
+    """LATENT 不落盘（几十 MB 且没法直接看），给出形状与统计。"""
+    samples = value.get("samples")
+    if samples is None:
+        return {"kind": "latent", "note": "缺少 samples 字段"}
+    flat = samples.detach().float()
+    return {
+        "kind": "latent",
+        "shape": list(samples.shape),
+        "dtype": str(samples.dtype),
+        "mean": round(float(flat.mean()), 4),
+        "std": round(float(flat.std()), 4),
+        "min": round(float(flat.min()), 4),
+        "max": round(float(flat.max()), 4),
+        "note": "latent 无法直接预览；要看图请在其后面接 VAEDecode 再探一次",
+    }
+
+
+class MCPProbe:
+    """探针：把流经这里的任意值 dump 下来，同时原样传给下游。
+
+    存在的理由：ComfyUI 的 ``/history`` 只收录**输出节点**的产物，中间某一步的
+    latent / 图像 / 文本拿不到。agent 编排图时想知道「第 3 步出来的是什么」，
+    只要把本节点插到那条线的后面即可 —— 因为默认直通，下游连线不需要改。
+
+    落盘位置是 ``output/mcp_probes/``，同时通过 ``ui.images`` 登记进 history，
+    这样 MCP 侧不用任何额外接口就能取回；``ui.text`` 里带一份结构化摘要。
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "label": (
+                    "STRING",
+                    {
+                        "default": "probe",
+                        "tooltip": "快照名字。会出现在返回结果里，也用作文件名前缀。",
+                    },
+                ),
+                "value": (
+                    "*",
+                    {"tooltip": "要观察的任意值（IMAGE / LATENT / AUDIO / STRING / 其它）。"},
+                ),
+            },
+            "optional": {
+                "passthrough": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "label_on": "直通",
+                        "label_off": "只观察",
+                        "tooltip": "开：原样输出，下游照常接。关：仍输出但语义上只做观察。",
+                    },
+                ),
+                "max_images": (
+                    "INT",
+                    {
+                        "default": 4,
+                        "min": 1,
+                        "max": 64,
+                        "tooltip": "IMAGE 批次最多存几张（避免一次探针刷出几百 MB）。",
+                    },
+                ),
+            },
+        }
+
+    RETURN_TYPES = ("*",)
+    RETURN_NAMES = ("value",)
+    FUNCTION = "probe"
+    CATEGORY = CATEGORY
+    OUTPUT_NODE = True
+    DESCRIPTION = "MCP 探针：观察任意节点每一步的实际输出，并把快照回传给 agent。"
+
+    def probe(self, label, value, passthrough=True, max_images=4):
+        summary = self._snapshot(label, value, int(max_images))
+        ui = {"text": [json.dumps(summary, ensure_ascii=False)]}
+        if summary.get("images"):
+            ui["images"] = summary["images"]
+        logger.info("[MCP] 探针 '%s': %s", label, json.dumps(summary, ensure_ascii=False)[:300])
+        # 直通与否都返回原值：ComfyUI 要求返回值长度与 RETURN_TYPES 对齐
+        return {"ui": ui, "result": (value,)}
+
+    def _snapshot(self, label, value, max_images):
+        label = str(label or "probe")
+        try:
+            kind = self._detect(value)
+            if kind == "image":
+                summary = _save_image_batch(value, label, max_images)
+            elif kind == "audio":
+                summary = _save_audio(value, label)
+            elif kind == "latent":
+                summary = _describe_latent(value)
+            else:
+                summary = self._describe_scalar(value)
+        except Exception as exc:  # noqa: BLE001 - 探针绝不能把整个任务搞挂
+            logger.warning("[MCP] 探针 '%s' 快照失败: %s", label, exc, exc_info=True)
+            summary = {"kind": "error", "error": f"{type(exc).__name__}: {exc}"}
+        summary["label"] = label
+        return summary
+
+    @staticmethod
+    def _detect(value) -> str:
+        try:
+            import torch
+
+            if isinstance(value, torch.Tensor):
+                return "image" if value.ndim == 4 else "tensor"
+        except Exception:  # noqa: BLE001
+            pass
+        if isinstance(value, dict):
+            if "samples" in value:
+                return "latent"
+            if "waveform" in value:
+                return "audio"
+        return "scalar"
+
+    @staticmethod
+    def _describe_scalar(value) -> dict:
+        if isinstance(value, str):
+            text = value
+            clipped = text if len(text) <= 4000 else text[:4000] + f"…（共 {len(text)} 字）"
+            return {"kind": "text", "chars": len(text), "text": clipped}
+        if isinstance(value, (int, float, bool)) or value is None:
+            return {"kind": type(value).__name__, "value": value}
+        if isinstance(value, (list, tuple)):
+            preview = [repr(item)[:80] for item in list(value)[:8]]
+            return {"kind": type(value).__name__, "length": len(value), "preview": preview}
+        try:
+            shape = list(value.shape)
+            dtype = str(getattr(value, "dtype", "?"))
+            return {"kind": type(value).__name__, "shape": shape, "dtype": dtype}
+        except Exception:  # noqa: BLE001
+            return {"kind": type(value).__name__, "repr": repr(value)[:500]}
+
+
 NODE_CLASS_MAPPINGS = {
     "MCPImageInput": MCPImageInput,
     "MCPTextInput": MCPTextInput,
@@ -379,6 +617,7 @@ NODE_CLASS_MAPPINGS = {
     "MCPIntInput": MCPIntInput,
     "MCPFloatInput": MCPFloatInput,
     "MCPBooleanInput": MCPBooleanInput,
+    "MCPProbe": MCPProbe,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -388,4 +627,5 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "MCPIntInput": "MCP 整数入口 (Int In)",
     "MCPFloatInput": "MCP 浮点入口 (Float In)",
     "MCPBooleanInput": "MCP 开关入口 (Bool In)",
+    "MCPProbe": "MCP 探针 (Probe)",
 }
