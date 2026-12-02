@@ -375,6 +375,22 @@ class ComfyClient:
         """终端日志原文。失败诊断包要靠它给出"这次跑起来之后"的输出。"""
         return await self.get_bytes("/internal/logs/raw")
 
+    async def model_folders(self) -> List[str]:
+        """``/models`` —— ComfyUI 认得的所有模型目录名（含空的）。
+
+        0.3.0 以后才有这个端点，老版本会 404；调用方按"拿不到"处理。
+        """
+        data = await self.get_json("/models")
+        if not isinstance(data, list):
+            return []
+        return [str(item) for item in data]
+
+    async def models_in(self, folder: str) -> List[str]:
+        data = await self.get_json(f"/models/{folder}")
+        if not isinstance(data, list):
+            return []
+        return [str(item) for item in data]
+
     # ----------------------------------------------------------- official api
 
     async def queue_prompt(self, prompt: Dict[str, Any], client_id: str) -> Dict[str, Any]:
@@ -904,6 +920,50 @@ PROBE_SUBDIR = "mcp_probes"
 PROBE_NODE = "MCPProbe"
 MANIFEST_NODE = "MCPWorkflowInput"
 
+# 模型清单也缓存：/models 只给目录名，每个目录还得再问一次，四十来次请求
+# 不该在每轮对话里重来。目录内容基本只在装模型时变，60 秒够用。
+_MODEL_CACHE: Dict[str, Any] = {"url": "", "ts": 0.0, "folders": None}
+_MODEL_TTL = 60.0
+
+
+async def load_model_folders(
+    client: ComfyClient, force: bool = False
+) -> Optional[Dict[str, List[str]]]:
+    """``{目录: [文件]}``。老版本 ComfyUI 没有 /models → 返回 None（不是错误）。"""
+    url = client.config.comfy_url
+    now = time.time()
+    cached = _MODEL_CACHE.get("folders")
+    if (
+        cached is not None
+        and not force
+        and _MODEL_CACHE.get("url") == url
+        and now - float(_MODEL_CACHE.get("ts") or 0) < _MODEL_TTL
+    ):
+        return cached
+
+    try:
+        names = await client.model_folders()
+    except ComfyError as exc:
+        logger.warning("[MCP] 取 /models 失败，模型清单退化为只看节点定义: %s", exc)
+        _MODEL_CACHE.update({"url": url, "ts": now, "folders": None})
+        return None
+    if not names:
+        return None
+
+    folders: Dict[str, List[str]] = {}
+    for name in names:
+        try:
+            folders[name] = await client.models_in(name)
+        except ComfyError:
+            folders[name] = []
+    _MODEL_CACHE.update({"url": url, "ts": now, "folders": folders})
+    logger.info(
+        "[MCP] 模型清单已加载：%s 个目录 / %s 个文件",
+        len(folders),
+        sum(len(files) for files in folders.values()),
+    )
+    return folders
+
 
 async def load_node_index(client: ComfyClient, force: bool = False) -> mcp_graph.NodeIndex:
     """拉一次 /object_info 建索引，缓存 60 秒。"""
@@ -1019,12 +1079,13 @@ def _missing_input_hints(errors: List[str]) -> List[str]:
     """从错误里凑几条"接下来该干什么"，比只念错误有用。"""
     hints: List[str] = []
     joined = "\n".join(errors)
-    if "不在可选项里" in joined:
+    if "不在可选项里" in joined or "这个模型文件" in joined:
         hints.append(
-            "枚举值不对：用 comfy_node_schema 看该字段的 options，"
-            "或者用 comfy_list_input_images / 文件列表确认真实文件名。"
+            "枚举值不对：用 comfy_node_schema 看该字段的 options；"
+            "模型文件用 comfy_list_models(query=..., kind=...) 查真实文件名；"
+            "图片文件用 comfy_list_input_images 确认真实名字。"
         )
-    if "没有 '" in joined or "没有叫" in joined:
+    if "这个节点" in joined:
         hints.append("节点名不存在：先 comfy_node_catalog(query=...) 搜一下正确名字。")
     if "必填输入没连也没给值" in joined:
         hints.append(
@@ -1165,6 +1226,9 @@ async def run_graph_tool(
         raise ComfyError(format_validation(report))
 
     nodes = mcp_graph.normalize_api_graph(graph)
+    # "这次到底用了什么"先算出来：模型版本 / seed / 步数 / 提示词 / 时长，
+    # 成功要看（对账），失败更要看（是不是模型选错了）。
+    params_report = mcp_graph.graph_params(nodes, index)
 
     saved_note = ""
     if not resuming:
@@ -1205,10 +1269,12 @@ async def run_graph_tool(
             )
 
         if not wait:
+            model_line = mcp_graph.format_params(params_report, param_limit=8)
             return _text(
                 f"已提交（prompt_id={prompt_id}，{len(nodes)} 节点）。\n"
                 f"用 comfy_run_graph(prompt_id=\"{prompt_id}\") 接着等，能拿到探针文本；"
                 "或用 comfy_wait / comfy_result（这两条只有产物，没有探针文本）。"
+                + ("\n" + "\n".join(model_line) if model_line else "")
                 + (f"\n{saved_note}" if saved_note else "")
             )
     else:
@@ -1297,6 +1363,11 @@ async def run_graph_tool(
             lines.append("")
             lines.append("Traceback（ComfyUI 原样输出）：")
             lines.extend(f"  {row}" for row in err["traceback"])
+        param_lines = mcp_graph.format_params(params_report, param_limit=10)
+        if param_lines:
+            lines.append("")
+            lines.append("这次用的参数（先确认模型/尺寸/时长是不是你要的）：")
+            lines.extend(f"  {row}" for row in param_lines)
         lines.append("")
         lines.append(
             f"环境：ComfyUI {env.get('comfyui_version')} · Python {env.get('python')} · "
@@ -1333,6 +1404,12 @@ async def run_graph_tool(
         text_lines.append(f"ℹ️ {note}")
     if saved_note:
         text_lines.append(f"💾 {saved_note}")
+
+    param_lines = mcp_graph.format_params(params_report)
+    if param_lines:
+        text_lines.append("")
+        text_lines.append("本次参数：")
+        text_lines.extend(f"  {row}" for row in param_lines)
 
     if probes:
         text_lines.append("")
@@ -1681,6 +1758,33 @@ BUILTIN_TOOLS: List[types.Tool] = [
             "type": "object",
             "properties": {"class": {"type": "string", "description": "节点类型名，如 KSampler。"}},
             "required": ["class"],
+            "additionalProperties": False,
+        },
+    ),
+    types.Tool(
+        name="comfy_list_models",
+        description=(
+            "【模型清单】这台 ComfyUI 上装了哪些模型文件，按目录归好，并说明每个位置"
+            "（unet_name / lora_name / vae_name / clip_name …）能填哪些文件、哪些节点在用它。\n"
+            "连图前查一次：模型文件名差一个单词或后缀就跑不起来，不能猜。\n"
+            "· 只看某一类 → kind='loras'\n"
+            "· 找名字里带某个词的文件 → query='minimax'\n"
+            "· 想确认某类模型有没有装 → include_empty=true（会列出空目录）\n"
+            "注意：同一个文件可能被很多输入复用（lora_1_name…lora_50_name），所以按"
+            "「用途」而不是按节点列。"
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "按文件名子串过滤，如 minimax / fp8 / qwen。"},
+                "kind": {"type": "string", "description": "只看某个模型目录，如 loras / vae / diffusion_models / text_encoders。"},
+                "include_empty": {
+                    "type": "boolean",
+                    "description": "把「这一整类都没装」的空目录也列出来，便于判断能不能做某类操作。",
+                    "default": False,
+                },
+                "limit": {"type": "integer", "description": "每类最多列多少个文件名，默认 40。", "default": 40},
+            },
             "additionalProperties": False,
         },
     ),
@@ -2127,6 +2231,40 @@ def build_server(client: ComfyClient, config: Config) -> Tuple[Server, WorkflowR
                 raise ComfyError(str(exc).strip("\"'")) from exc
             return _text(schema)
 
+        if name == "comfy_list_models":
+            index = await load_node_index(client)
+            folders = await load_model_folders(client)
+            report = mcp_graph.model_inventory(
+                index,
+                folders,
+                query=str(args.get("query") or ""),
+                kind=str(args.get("kind") or ""),
+                include_empty=bool(args.get("include_empty")),
+                limit=max(1, min(int(args.get("limit") or 40), 200)),
+            )
+            head: Dict[str, Any] = {}
+            if folders is None:
+                head["来源"] = (
+                    "只读到节点定义（这台 ComfyUI 没有 /models 端点），"
+                    "下面按「哪个输入能填什么文件」列，目录名是推断出来的。"
+                )
+            else:
+                head["来源"] = (
+                    f"ComfyUI /models：{len(folders)} 个目录 / "
+                    f"{sum(len(v) for v in folders.values())} 个文件"
+                )
+            models = report.get("模型") or {}
+            if models:
+                head["用途"] = {
+                    key: {
+                        "能填在哪": entry["inputs"][:6],
+                        "哪些节点在用": entry["nodes"][:6],
+                        "文件数": entry["files_total"],
+                    }
+                    for key, entry in models.items()
+                }
+            return _text({**head, **report})
+
         if name == "comfy_validate_graph":
             graph = _coerce_graph(args.get("graph"))
             index = await load_node_index(client)
@@ -2139,8 +2277,18 @@ def build_server(client: ComfyClient, config: Config) -> Tuple[Server, WorkflowR
                     f"✅ 校验通过：{stats.get('nodes')} 节点 / {stats.get('links')} 连线 / "
                     f"{stats.get('classes')} 种节点"
                     f"，输出节点 {stats.get('output_nodes')}",
-                    "调 comfy_run_graph 提交（同一个 graph 直接传过去就行）。",
                 ]
+                models = stats.get("models") or {}
+                if models:
+                    text.append(
+                        "会加载的模型："
+                        + " · ".join(
+                            f"{kind}={path}"
+                            for kind, files in models.items()
+                            for path in files
+                        )
+                    )
+                text.append("调 comfy_run_graph 提交（同一个 graph 直接传过去就行）。")
                 for item in report["warnings"]:
                     text.append(f"⚠️ {item}")
                 for item in report["infos"]:

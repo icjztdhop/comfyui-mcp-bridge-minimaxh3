@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """动态编排的端到端验证：agent 从零搭一张图 → 校验 → 跑 → 看探针。
 
-三个子命令，分别证明三件事：
+四个子命令，分别证明四件事：
 
 ``tiny``   接上真 ComfyUI，用**字典**查出来的节点从零拼一张小图（不加载任何权重，
            几百毫秒就跑完），然后确认探针把中间结果带回来了。这条验证"编排闭环"。
 ``guard``  故意交一张坏图，确认校验器在**提交之前**就拦住它 —— 不花 GPU 时间。
 ``real``   拿一张真工作流的 API 图，挂一个探针，跑完整视频生成，
            确认每秒进度、探针快照、产物下载在长任务上都成立。
+``mixed``  从模型清单出发，两张图串成一条链：第一段出画面，把**同一个画面**
+           直接连进第二段的参考图端口（不落盘、不走 LoadImage），
+           时长由浮点表达式算出来。验证"混合生成 + 参数全由 agent 指定"。
 
 用法::
 
@@ -15,6 +18,7 @@
     python tools/e2e_graph.py tiny
     python tools/e2e_graph.py guard
     python tools/e2e_graph.py real --workflow minimax_h3_ref2v --duration 2 --timeout 600
+    python tools/e2e_graph.py mixed --duration 0.25 --steps 8 --timeout 900
 """
 from __future__ import annotations
 
@@ -332,11 +336,217 @@ async def cmd_real(args) -> int:
     return 0
 
 
+def pick(files: List[str], *needles: str) -> Optional[str]:
+    """按关键词挑一个文件，挑不到返回 None（让调用方报清楚的错）。"""
+    for needle in needles:
+        hit = next((name for name in files if needle.lower() in name.lower()), None)
+        if hit:
+            return hit
+    return files[0] if files else None
+
+
+async def cmd_mixed(args) -> int:
+    """两段串一条链：第一段出画面 → 同一个画面喂给第二段当参考图。
+
+    这台机器没装绘图模型，所以"生成图片"这一步用视频的首帧充当 ——
+    但结构上就是「生成 → 拿产物 → 接着生成」，中间那张图**没有落盘、
+    没有 LoadImage**，是直接把上一段的 IMAGE 输出连进下一段的 ref_images。
+    """
+    stages = "第一段 t2v" + " → 首帧 → " + "第二段 i2v"
+    print(f"=== mixed：{stages}（时长由浮点表达式算） ===")
+    async with Session(args.timeout) as s:
+        # 1) 模型清单：连"用哪个权重"也是查出来的，不是写死的
+        tools = [t.name for t in (await s.session.list_tools()).tools]
+        check("工具列表里有 comfy_list_models", "comfy_list_models" in tools)
+        catalog = payload(await s.call("comfy_list_models", {})) or {}
+        models = catalog.get("模型") or {}
+        check("模型清单按目录分类", bool(models), list(models))
+        unet = pick(models.get("diffusion_models", {}).get("files") or [], "minimax")
+        clip = pick(models.get("text_encoders", {}).get("files") or [], "qwen", "minimax")
+        vaes = models.get("vae", {}).get("files") or []
+        video_vae = pick(vaes, "video")
+        audio_vae = pick(vaes, "audio")
+        check("查到 diffusion_models 权重", bool(unet), unet)
+        check("查到 text_encoders 权重", bool(clip), clip)
+        check("查到视频 VAE", bool(video_vae), video_vae)
+        check("查到音频 VAE", bool(audio_vae), audio_vae)
+        if not (unet and clip and video_vae and audio_vae):
+            print("!! 模型不全，先装齐再跑")
+            return 1
+
+        # 2) 连图：全参数由这里给定，没有任何一个值是"节点默认"
+        length_expr = "max(5, round(a * 24)) + (5 - (max(5, round(a * 24)) % 17)) % 17"
+        # 第二段半长，公式也换一个 —— 两段的时长都是算出来的，不是写死的
+        short_expr = "max(5, round(a * 12)) + (5 - (max(5, round(a * 12)) % 17)) % 17"
+        graph: Dict[str, Any] = {
+            # --- 共用的加载器
+            "1": {"class_type": "UNETLoader", "inputs": {"unet_name": unet, "weight_dtype": "default"}},
+            "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": clip, "type": "minimax", "device": "default"}},
+            "3": {"class_type": "VAELoader", "inputs": {"vae_name": video_vae}},
+            "4": {"class_type": "VAELoader", "inputs": {"vae_name": audio_vae}},
+            # --- 第一段：给一段提示词，出画面
+            "5": {
+                "class_type": "MiniMaxH3ReferenceToVideo",
+                "inputs": {
+                    "clip": ["2", 0],
+                    "vae": ["3", 0],
+                    "audio_vae": ["4", 0],
+                    "prompt": "一个白色马克杯放在木质桌面上，窗外阳光斜射进来，镜头缓慢推近，画面干净无文字。",
+                    "width": 448,
+                    "height": 256,
+                    "length": ["6", 1],
+                    "ref_image_size": "match",
+                },
+            },
+            "6": {
+                "class_type": "ComfyMathExpression",
+                "inputs": {"values.a": ["7", 0], "expression": length_expr},
+            },
+            "7": {
+                "class_type": "MCPFloatInput",
+                "inputs": {"name": "seconds_stage1", "value": float(args.duration)},
+            },
+            "8": {"class_type": "BasicGuider", "inputs": {"model": ["1", 0], "conditioning": ["5", 0]}},
+            "9": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "res_multistep"}},
+            "10": {
+                "class_type": "BasicScheduler",
+                "inputs": {"model": ["1", 0], "scheduler": "simple", "steps": int(args.steps), "denoise": 1.0},
+            },
+            "11": {"class_type": "RandomNoise", "inputs": {"noise_seed": int(args.seed)}},
+            "12": {
+                "class_type": "SamplerCustomAdvanced",
+                "inputs": {
+                    "noise": ["11", 0],
+                    "guider": ["8", 0],
+                    "sampler": ["9", 0],
+                    "sigmas": ["10", 0],
+                    "latent_image": ["5", 1],
+                },
+            },
+            "13": {"class_type": "VAEDecode", "inputs": {"samples": ["12", 0], "vae": ["3", 0]}},
+            "14": {"class_type": "VAEDecodeAudio", "inputs": {"samples": ["12", 0], "vae": ["4", 0]}},
+            "15": {
+                "class_type": "CreateVideo",
+                "inputs": {"images": ["13", 0], "audio": ["14", 0], "fps": 24.0, "bit_depth": 8},
+            },
+            "16": {
+                "class_type": "SaveVideo",
+                "inputs": {
+                    "video": ["15", 0],
+                    "filename_prefix": "video/mcp_mixed_stage1",
+                    "format": "auto",
+                    "format.codec": "auto",
+                    "codec": "auto",
+                },
+            },
+            "17": {
+                "class_type": "MCPProbe",
+                "inputs": {"label": "stage1_frame", "value": ["13", 0], "max_images": 1},
+            },
+            # --- 第二段：把第一段的画面**直接**当参考图（不落盘、不 LoadImage）
+            "20": {
+                "class_type": "MiniMaxH3ReferenceToVideo",
+                "inputs": {
+                    "clip": ["2", 0],
+                    "vae": ["3", 0],
+                    "audio_vae": ["4", 0],
+                    "ref_images.ref_image_0": ["13", 0],
+                    "prompt": "<ref_image_0>是这个画面的内容，保持主体、材质、光线与构图不变，"
+                    "镜头继续缓慢推近并轻微上摇，画面干净无文字。",
+                    "width": 448,
+                    "height": 256,
+                    "length": ["21", 1],
+                    "ref_image_size": "match",
+                },
+            },
+            "21": {
+                "class_type": "ComfyMathExpression",
+                "inputs": {"values.a": ["22", 0], "expression": short_expr},
+            },
+            "22": {
+                "class_type": "MCPFloatInput",
+                "inputs": {"name": "seconds_stage2", "value": float(args.duration)},
+            },
+            "23": {"class_type": "BasicGuider", "inputs": {"model": ["1", 0], "conditioning": ["20", 0]}},
+            "24": {"class_type": "RandomNoise", "inputs": {"noise_seed": int(args.seed) + 1}},
+            "25": {
+                "class_type": "SamplerCustomAdvanced",
+                "inputs": {
+                    "noise": ["24", 0],
+                    "guider": ["23", 0],
+                    "sampler": ["9", 0],
+                    "sigmas": ["10", 0],
+                    "latent_image": ["20", 1],
+                },
+            },
+            "26": {"class_type": "VAEDecode", "inputs": {"samples": ["25", 0], "vae": ["3", 0]}},
+            "27": {"class_type": "VAEDecodeAudio", "inputs": {"samples": ["25", 0], "vae": ["4", 0]}},
+            "28": {
+                "class_type": "CreateVideo",
+                "inputs": {"images": ["26", 0], "audio": ["27", 0], "fps": 24.0, "bit_depth": 8},
+            },
+            "29": {
+                "class_type": "SaveVideo",
+                "inputs": {
+                    "video": ["28", 0],
+                    "filename_prefix": "video/mcp_mixed_stage2",
+                    "format": "auto",
+                    "format.codec": "auto",
+                    "codec": "auto",
+                },
+            },
+            "30": {
+                "class_type": "MCPProbe",
+                "inputs": {"label": "stage2_frame", "value": ["26", 0], "max_images": 1},
+            },
+        }
+        print(f"  模型: {unet} | {clip} | {video_vae} | {audio_vae}")
+        print(f"  参数: steps={args.steps} seed={args.seed} 秒数={args.duration} 尺寸=448x256")
+
+        result = await s.call("comfy_validate_graph", {"graph": graph})
+        text = text_of(result)
+        check("校验通过", not is_error(result), "" if not is_error(result) else text[:800])
+        if is_error(result):
+            return 1
+        check("校验阶段就报出要加载的模型", "会加载的模型" in text, text[:300])
+        check("认出这是模型文件而不是普通枚举", "diffusion_models=" in text, text[:300])
+
+        # 3) 跑
+        print("  提交（两段，看进度）…")
+        s.t0 = time.time()
+        result = await s.call("comfy_run_graph", {"graph": graph, "timeout": float(args.timeout)}, progress=True)
+        elapsed = time.time() - s.t0
+        text = text_of(result)
+        print(text)
+        print(f"\n=== 用时 {elapsed:.1f}s，进度回调 {s.ticks} 次 ===")
+        check("执行成功", not is_error(result), "" if not is_error(result) else text[:800])
+        check("进度回调不止一次", s.ticks >= 3, s.ticks)
+        check("第一段探针回来了", "◆ [stage1_frame]" in text, text[:400])
+        check("第二段探针回来了", "◆ [stage2_frame]" in text, text[:400])
+        check("两段都出了视频", text.count(".mp4") >= 2, text.count(".mp4"))
+        check("回显用了哪些模型（含 lora 目录之外的四类）", "模型：" in text and "vae=" in text, text[:600])
+        check("回显 seed", f"11.noise_seed={args.seed}" in text, text[:800])
+        check("回显步数", f"10.steps={args.steps}" in text, "")
+        check("回显提示词", "白色马克杯" in text, "")
+        check("浮点表达式被摊开（能看到秒数）", "ComfyMathExpression" in text, "")
+
+        for block in result.content:
+            if getattr(block, "type", "") == "image":
+                raw = base64.b64decode(block.data)
+                path = os.path.join(OUT_DIR, "mixed_stage2_frame.png")
+                with open(path, "wb") as handle:
+                    handle.write(raw)
+                print(f"  第二段首帧 -> {path} ({len(raw)}B)")
+                break
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["tiny", "guard", "real"])
+    ap.add_argument("cmd", choices=["tiny", "guard", "real", "mixed"])
     ap.add_argument("--workflow", default="minimax_h3_ref2v")
-    ap.add_argument("--duration", type=float, default=2.0)
+    ap.add_argument("--duration", type=float, default=2.0, help="mixed 子命令里指第一段的秒数")
+    ap.add_argument("--steps", type=int, default=8, help="mixed 的采样步数（agent 自己定）")
     ap.add_argument("--seed", type=int, default=0, help="0 表示每次随机（避免命中 ComfyUI 执行缓存）")
     ap.add_argument("--timeout", default="600")
     a = ap.parse_args()
@@ -347,6 +557,8 @@ def main() -> int:
         asyncio.run(cmd_tiny())
     elif a.cmd == "guard":
         asyncio.run(cmd_guard())
+    elif a.cmd == "mixed":
+        asyncio.run(cmd_mixed(a))
     else:
         asyncio.run(cmd_real(a))
 

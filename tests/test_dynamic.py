@@ -67,6 +67,7 @@ class FakeGraphComfy(ms.ComfyClient):
         self.logs_after = False
         self.submitted = False  # 提交之后才会有新的终端输出
         self.prompt_id = "pid-graph-01"
+        self.no_models_endpoint = False  # 模拟老版本 ComfyUI 没有 /models
 
     async def client(self):  # pragma: no cover
         raise AssertionError("测试里不该发真 HTTP")
@@ -103,6 +104,16 @@ class FakeGraphComfy(ms.ComfyClient):
 
     async def progress(self, prompt_id):
         return {"node": "5", "value": 8, "max": 20, "finished": False}
+
+    async def model_folders(self):
+        if self.no_models_endpoint:
+            raise ms.ComfyError("GET /models 返回 HTTP 404: {\"error\": \"not found\"}")
+        return ["checkpoints", "loras", "vae"]
+
+    async def models_in(self, folder):
+        if folder == "checkpoints":
+            return ["a.safetensors", "b.safetensors"]
+        return []
 
     async def queue_prompt(self, prompt, client_id):
         self.submitted = True
@@ -234,6 +245,7 @@ def is_error(result):
 def reset_caches():
     ms._INDEX_CACHE.update({"url": "", "ts": 0.0, "index": None})  # noqa: SLF001
     ms._GRAPH_BY_PROMPT.clear()  # noqa: SLF001
+    ms._MODEL_CACHE.update({"url": "", "ts": 0.0, "folders": None})  # noqa: SLF001
 
 
 def probed_graph():
@@ -447,6 +459,91 @@ async def test_progress_line():
     check("探针文件被单独收集", files == {"p.png"}, files)
 
 
+async def test_models():
+    print("\n[9] 模型清单")
+    reset_caches()
+    config = make_config()
+    comfy = FakeGraphComfy(config)
+    async with Harness(comfy, config) as h:
+        payload = json.loads(text_of(await h.call("comfy_list_models")))
+        models = payload["模型"]
+        check("按目录列出文件", models["checkpoints"]["files"] == ["a.safetensors", "b.safetensors"], payload)
+        check("说清能填在哪", models["checkpoints"]["inputs"] == ["ckpt_name"], models["checkpoints"])
+        check("说清哪些节点在用", models["checkpoints"]["nodes"] == ["CheckpointLoaderSimple"])
+        check("报告数据来源", "/models" in payload["来源"], payload["来源"])
+        check("空目录默认不列", "空目录（没装这类模型）" not in payload, list(payload))
+
+        payload = json.loads(text_of(await h.call("comfy_list_models", include_empty=True)))
+        check(
+            "要看的时候能列空目录",
+            payload.get("空目录（没装这类模型）") == ["loras", "vae"],
+            payload.get("空目录（没装这类模型）"),
+        )
+
+        payload = json.loads(text_of(await h.call("comfy_list_models", query="b.safe")))
+        check("按文件名过滤", payload["模型"]["checkpoints"]["files"] == ["b.safetensors"], payload)
+
+        payload = json.loads(text_of(await h.call("comfy_list_models", query="没有这个模型")))
+        check("查不到给建议而不是空回", "建议" in payload, payload)
+
+        schema = json.loads(
+            text_of(await h.call("comfy_node_schema", **{"class": "CheckpointLoaderSimple"}))
+        )
+        ckpt = [item for item in schema["inputs"] if item["name"] == "ckpt_name"][0]
+        check("节点详情标出模型目录", ckpt.get("model_kind") == "checkpoints", ckpt)
+        check("节点详情标出可选总数", ckpt.get("model_files_total") == 2, ckpt)
+
+
+async def test_models_without_endpoint():
+    print("\n[10] 老版本 ComfyUI（没有 /models）")
+    reset_caches()
+    config = make_config()
+    comfy = FakeGraphComfy(config)
+    comfy.no_models_endpoint = True
+    async with Harness(comfy, config) as h:
+        payload = json.loads(text_of(await h.call("comfy_list_models")))
+        check("退化成只看节点定义", "只读到节点定义" in payload["来源"], payload.get("来源"))
+        check(
+            "照样列得出文件",
+            payload["模型"]["checkpoints"]["files"] == ["a.safetensors", "b.safetensors"],
+            payload["模型"],
+        )
+
+
+async def test_params_echo():
+    print("\n[11] 一次生成用了什么参数")
+    reset_caches()
+    config = make_config()
+    comfy = FakeGraphComfy(config)
+    async with Harness(comfy, config) as h:
+        result = await h.call("comfy_validate_graph", graph=good_graph())
+        text = text_of(result)
+        check("校验通过时预告要加载的模型", "会加载的模型" in text, text)
+        check("点名具体模型文件", "checkpoints=a.safetensors" in text, text)
+
+        result = await h.call("comfy_run_graph", graph=probed_graph())
+        text = text_of(result)
+        check("跑完回显模型", "模型：" in text and "a.safetensors" in text, text)
+        check("跑完回显提示词", "a cat" in text, text)
+        check("跑完回显 seed 和步数", "5.seed=7" in text and "5.steps=20" in text, text)
+        check("跑完回显尺寸", "4.width=512" in text, text)
+
+
+async def test_model_file_typo():
+    print("\n[12] 模型文件名写错时怎么提示")
+    reset_caches()
+    async with Harness() as h:
+        broken = good_graph()
+        broken["1"]["inputs"]["ckpt_name"] = "a-safe tensors.safetensors"
+        result = await h.call("comfy_validate_graph", graph=broken)
+        text = text_of(result)
+        check("写错模型名是错误响应", is_error(result), text[:200])
+        check("说清是模型文件不存在", "没有 " in text and "这个模型文件" in text, text[:400])
+        check("告诉一共几个可选", "共 2 个可选" in text, text[:400])
+        check("给出最接近的名字", "最接近" in text, text[:500])
+        check("提示去查模型清单", "comfy_list_models" in text, text[-300:])
+
+
 async def amain():
     await test_catalog()
     await test_schema()
@@ -456,6 +553,10 @@ async def amain():
     await test_timeout_then_resume()
     await test_save_as_tool()
     await test_progress_line()
+    await test_models()
+    await test_models_without_endpoint()
+    await test_params_echo()
+    await test_model_file_typo()
 
 
 def main() -> int:
