@@ -34,7 +34,9 @@ dev = ["mcp>=1.2", "httpx>=0.27", "pytest>=8", "pytest-asyncio>=0.23"]
 comfyui-mcp-server = "mcp_server:main"
 
 [tool.setuptools]
-py-modules = ["mcp_server"]
+# mcp_graph.py 是 MCP 侧的节点索引 / 图校验 / 诊断包纯逻辑，服务器要 import 它，
+# 漏掉它会导致装完 comfyui-mcp-server 一启动就 ImportError。
+py-modules = ["mcp_server", "mcp_graph"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

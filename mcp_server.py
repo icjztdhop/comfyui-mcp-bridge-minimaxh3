@@ -62,6 +62,8 @@ import mcp.types as types
 from mcp.server import NotificationOptions, Server
 from mcp.server.stdio import stdio_server
 
+import mcp_graph
+
 logger = logging.getLogger("comfyui-mcp")
 
 SERVER_NAME = "comfyui-bridge"
@@ -345,6 +347,33 @@ class ComfyClient:
 
     async def list_input_images(self, prefix: str = "", limit: int = 200) -> Dict[str, Any]:
         return await self.get_json("/mcp/input-images", prefix=prefix or None, limit=limit)
+
+    async def progress(self, prompt_id: str) -> Dict[str, Any]:
+        """插件旁路捕获的执行进度。
+
+        老版本插件没有这个路由，取不到就返回空 dict —— 进度只是锦上添花，
+        不能让一次 404 把整次生成搞掉。
+        """
+        try:
+            data = await self.get_json(f"/mcp/progress/{prompt_id}")
+        except ComfyError:
+            return {}
+        if isinstance(data, dict):
+            return data.get("progress") or {}
+        return {}
+
+    # ------------------------------------------------------- ComfyUI 官方只读
+
+    async def object_info(self) -> Dict[str, Any]:
+        """全量节点定义（约 1.9 MB / 1200+ 节点），只用于本地建索引。"""
+        return await self.get_json("/object_info")
+
+    async def system_stats(self) -> Dict[str, Any]:
+        return await self.get_json("/system_stats")
+
+    async def raw_logs(self) -> bytes:
+        """终端日志原文。失败诊断包要靠它给出"这次跑起来之后"的输出。"""
+        return await self.get_bytes("/internal/logs/raw")
 
     # ----------------------------------------------------------- official api
 
@@ -853,6 +882,491 @@ def summarize_run(
     return "\n".join(lines)
 
 
+# --------------------------------------------------- 动态编排（agent 自建图）
+#
+# 这一节把"agent 自己连一张图、跑起来、只看它关心的那几个节点"做成闭环：
+#
+#   comfy_node_catalog / comfy_node_schema  → 当字典查（/object_info 1.9MB，不能通读）
+#   comfy_validate_graph                    → 提交前把所有端点验一遍
+#   comfy_run_graph                         → 提交 → 每秒进度 → 探针回传 → 失败诊断包
+#
+# 图一律用 API 格式（``{node_id: {class_type, inputs}}``）。好处是"端点连上了吗"
+# 直接退化成"inputs 里那个 [id, slot] 指得到吗"，不需要再维护一套 links 数组。
+
+_INDEX_CACHE: Dict[str, Any] = {"url": "", "ts": 0.0, "index": None}
+_INDEX_TTL = 60.0
+# 提交过的图按 prompt_id 留几份：超时后接着用 comfy_run_graph(prompt_id=...)
+# 收尾时还得知道哪个节点是探针、label 叫什么。
+_GRAPH_BY_PROMPT: Dict[str, Dict[str, Any]] = {}
+_GRAPH_KEEP = 8
+_LOG_LIMIT = 12000
+PROBE_SUBDIR = "mcp_probes"
+PROBE_NODE = "MCPProbe"
+MANIFEST_NODE = "MCPWorkflowInput"
+
+
+async def load_node_index(client: ComfyClient, force: bool = False) -> mcp_graph.NodeIndex:
+    """拉一次 /object_info 建索引，缓存 60 秒。"""
+    url = client.config.comfy_url
+    now = time.time()
+    cached = _INDEX_CACHE.get("index")
+    if (
+        cached is not None
+        and not force
+        and _INDEX_CACHE.get("url") == url
+        and now - float(_INDEX_CACHE.get("ts") or 0) < _INDEX_TTL
+    ):
+        return cached
+
+    info = await client.object_info()
+    if not isinstance(info, dict) or not info:
+        raise ComfyError(
+            "ComfyUI 的 /object_info 是空的，没法查节点。"
+            "通常意味着 ComfyUI 还没加载完自定义节点，稍等再试。"
+        )
+    index = mcp_graph.NodeIndex(info)
+    _INDEX_CACHE.update({"url": url, "ts": now, "index": index})
+    logger.info("[MCP] 节点目录已加载：%s 个节点", len(index))
+    return index
+
+
+async def take_log_mark(client: ComfyClient) -> Optional[Dict[str, Any]]:
+    """记下提交前日志的长度和最后一行，用来切出"这次跑起来之后"的增量。"""
+    try:
+        raw = await client.raw_logs()
+    except ComfyError as exc:
+        logger.debug("[MCP] 取日志失败，诊断包会退化: %s", exc)
+        return None
+    clean = mcp_graph.strip_ansi(raw.decode("utf-8", "replace"))
+    lines = [line for line in clean.splitlines() if line.strip()]
+    return {"bytes": len(clean), "tail": lines[-1] if lines else ""}
+
+
+def _remember_graph(prompt_id: str, graph: Dict[str, Any]) -> None:
+    _GRAPH_BY_PROMPT[prompt_id] = graph
+    if len(_GRAPH_BY_PROMPT) > _GRAPH_KEEP:
+        for stale in list(_GRAPH_BY_PROMPT)[: len(_GRAPH_BY_PROMPT) - _GRAPH_KEEP]:
+            _GRAPH_BY_PROMPT.pop(stale, None)
+
+
+def describe_progress(
+    snapshot: Dict[str, Any],
+    graph: Dict[str, Any],
+    elapsed: float,
+    queue_hint: str = "",
+) -> str:
+    """把进度快照压成一行给模型看的话。"""
+    bits = [f"已等 {elapsed:.0f} 秒"]
+    node_id = snapshot.get("node")
+    if node_id is not None:
+        node = graph.get(str(node_id)) or {}
+        class_name = str(node.get("class_type") or "")
+        piece = f"节点 {node_id}"
+        if class_name:
+            piece += f" {class_name}"
+        value, total = snapshot.get("value"), snapshot.get("max")
+        if isinstance(value, int) and isinstance(total, int) and total > 0:
+            piece += f" {value}/{total}（{value * 100 // total}%）"
+        bits.append(piece)
+    elif queue_hint:
+        bits.append(queue_hint)
+    if snapshot.get("finished"):
+        bits.append("收尾中")
+    return " · ".join(bits)
+
+
+def collect_probe_results(
+    graph: Dict[str, Any], entry: Dict[str, Any]
+) -> Tuple[List[Dict[str, Any]], set]:
+    """从 history 里挑出探针节点的产出。
+
+    返回 ``(探针结果列表, 属于探针的文件名集合)`` —— 后者用来把探针快照从
+    "正式产物"里摘出去，免得 agent 把中间态当成最终视频。
+    """
+    probes: List[Dict[str, Any]] = []
+    probe_files: set = set()
+    outputs = entry.get("outputs") or {}
+    if not isinstance(outputs, dict):
+        return probes, probe_files
+
+    for node_id, payload in outputs.items():
+        node = graph.get(str(node_id)) or {}
+        if str(node.get("class_type") or "") != PROBE_NODE:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        label = str((node.get("inputs") or {}).get("label") or f"probe_{node_id}")
+        texts = [item for item in (payload.get("text") or []) if isinstance(item, str)]
+        images = []
+        for item in payload.get("images") or []:
+            if not isinstance(item, dict) or not item.get("filename"):
+                continue
+            images.append(
+                {
+                    "filename": item["filename"],
+                    "subfolder": item.get("subfolder", ""),
+                    "type": item.get("type", "output"),
+                }
+            )
+            probe_files.add(item["filename"])
+        probes.append(
+            {"node_id": str(node_id), "label": label, "text": texts, "images": images}
+        )
+    return probes, probe_files
+
+
+def _missing_input_hints(errors: List[str]) -> List[str]:
+    """从错误里凑几条"接下来该干什么"，比只念错误有用。"""
+    hints: List[str] = []
+    joined = "\n".join(errors)
+    if "不在可选项里" in joined:
+        hints.append(
+            "枚举值不对：用 comfy_node_schema 看该字段的 options，"
+            "或者用 comfy_list_input_images / 文件列表确认真实文件名。"
+        )
+    if "没有 '" in joined or "没有叫" in joined:
+        hints.append("节点名不存在：先 comfy_node_catalog(query=...) 搜一下正确名字。")
+    if "必填输入没连也没给值" in joined:
+        hints.append(
+            "必填输入没接：要么连一条线（[来源节点ID, 输出序号]），"
+            "要么写进 intentional_empty 明确声明留空。"
+        )
+    if "环" in joined:
+        hints.append("图里有环：ComfyUI 是 DAG，采样器输出不能再喂回它自己的输入。")
+    if not hints:
+        hints.append("按上面的错误逐条改；改完再调一次 comfy_validate_graph 确认。")
+    return hints
+
+
+def format_validation(report: Dict[str, Any], title: str = "图校验没通过") -> str:
+    errors = report.get("errors") or []
+    total = report.get("errors_total") or len(errors)
+    lines = [f"{title}（{total} 个错误）"]
+    if total > len(errors):
+        lines.append(f"  （只显示前 {len(errors)} 条，修完这些再看剩下的）")
+    for item in errors:
+        lines.append(f"  · {item}")
+    for item in report.get("warnings") or []:
+        lines.append(f"  ⚠️ {item}")
+    for item in report.get("infos") or []:
+        lines.append(f"  ℹ️ {item}")
+    stats = report.get("stats") or {}
+    if stats:
+        lines.append(
+            f"统计：{stats.get('nodes')} 节点 / {stats.get('links')} 连线 / "
+            f"{stats.get('classes')} 种节点类型"
+        )
+    for hint in _missing_input_hints(errors):
+        lines.append(f"👉 {hint}")
+    return "\n".join(lines)
+
+
+def graph_needs_manifest(graph: Dict[str, Any], tool_name: str, description: str) -> bool:
+    """给裸 API 图补一个 MCPWorkflowInput，存下来才真的是一个工具。"""
+    for node in graph.values():
+        if isinstance(node, dict) and node.get("class_type") == MANIFEST_NODE:
+            inputs = node.setdefault("inputs", {})
+            inputs["tool_name"] = tool_name
+            if description:
+                inputs["description"] = description
+            return False
+    numeric = [int(key) for key in graph if str(key).isdigit()]
+    new_id = str(max(numeric) + 1) if numeric else "1"
+    graph[new_id] = {
+        "class_type": MANIFEST_NODE,
+        "inputs": {
+            "tool_name": tool_name,
+            "description": description or f"由 agent 编排的工作流 {tool_name}",
+            "output_kind": "auto",
+            "enabled": True,
+        },
+    }
+    return True
+
+
+async def build_diagnosis(
+    client: ComfyClient,
+    prompt_id: str,
+    graph: Dict[str, Any],
+    error: Optional[Dict[str, Any]],
+    elapsed: float,
+    mark: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """失败诊断包：报错原文 + 本次日志增量 + 版本/环境/显卡 + 图快照。"""
+    env: Dict[str, Any] = {}
+    try:
+        env = mcp_graph.summarize_env(await client.system_stats())
+    except ComfyError as exc:
+        env = {"error": f"取 /system_stats 失败: {exc}"}
+
+    logs = ""
+    try:
+        raw = (await client.raw_logs()).decode("utf-8", "replace")
+        logs = mcp_graph.log_delta(mark, raw)
+    except ComfyError as exc:
+        logs = f"（取不到日志: {exc}）"
+    if len(logs) > _LOG_LIMIT:
+        logs = f"…（只保留最后 {_LOG_LIMIT} 字符）\n" + logs[-_LOG_LIMIT:]
+
+    return {
+        "prompt_id": prompt_id,
+        "elapsed_seconds": round(elapsed, 1),
+        "error": error,
+        "env": env,
+        "logs": logs.strip(),
+        "graph": {
+            "nodes": len(graph),
+            "summary": {
+                node_id: {
+                    "class_type": (node or {}).get("class_type"),
+                    "inputs": (node or {}).get("inputs"),
+                }
+                for node_id, node in list(graph.items())[:60]
+            },
+        },
+    }
+
+
+async def run_graph_tool(
+    client: ComfyClient,
+    config: Config,
+    graph: Optional[Dict[str, Any]],
+    intentional_empty: Sequence[str] = (),
+    wait: bool = True,
+    timeout: Optional[float] = None,
+    force: bool = False,
+    prompt_id: str = "",
+    save_as: str = "",
+    tool_name: str = "",
+    description: str = "",
+    overwrite: bool = False,
+    on_tick: Optional[Any] = None,
+    interval: float = 1.0,
+) -> List[types.ContentBlock]:
+    """跑一张 agent 自己连的图。"""
+    started = time.time()
+
+    # ---------- 0. 续等一个已提交的图（超时后接着收尾，绝不再提交一次）
+    resuming = bool(prompt_id)
+    if resuming and not graph:
+        graph = _GRAPH_BY_PROMPT.get(prompt_id)
+        if graph is None:
+            return _text(
+                f"没有 prompt_id={prompt_id} 的图记录（本进程没提交过它）。"
+                "用 comfy_wait / comfy_result 接着查，但那两个接口拿不到探针文本。"
+            )
+    if not isinstance(graph, dict) or not graph:
+        raise ComfyError("graph 是空的：至少要给一个 {节点ID: {class_type, inputs}} 的图。")
+
+    # ---------- 1. 校验（续等时也跑一遍，纯粹为了拿 stats 和提示）
+    index = await load_node_index(client)
+    report = mcp_graph.validate_graph(graph, index, intentional_empty)
+    if not report["ok"] and not force:
+        raise ComfyError(format_validation(report))
+
+    nodes = mcp_graph.normalize_api_graph(graph)
+
+    saved_note = ""
+    if not resuming:
+        # ---------- 2. 存成工具（可选）
+        if save_as or tool_name:
+            saved = json.loads(json.dumps(graph))
+            stored_name = save_as or tool_name
+            added = graph_needs_manifest(saved, tool_name or save_as, description)
+            try:
+                data = await client.register_workflow(
+                    {"workflow": saved, "name": stored_name, "overwrite": overwrite}
+                )
+                saved_note = (
+                    f"已存成工作流 '{data.get('workflow')}'"
+                    + (
+                        f"，MCP 工具名 {mcp_tool_name(data.get('tool_name') or tool_name, config.tool_prefix)}"
+                        if data.get("tool_name")
+                        else ""
+                    )
+                    + ("（自动补了 MCPWorkflowInput 节点）" if added else "")
+                )
+            except ComfyError as exc:
+                saved_note = f"⚠️ 存成工具失败: {exc}"
+
+        # ---------- 3. 提交
+        mark = await take_log_mark(client)
+        queued = await client.queue_prompt(nodes, client_id=f"mcp-graph-{os.getpid()}")
+        prompt_id = str(queued.get("prompt_id") or "")
+        if not prompt_id:
+            raise ComfyError(f"入队后没拿到 prompt_id，ComfyUI 返回: {queued}")
+        _remember_graph(prompt_id, nodes)
+
+        # 提交那一刻的队列校验错误（ComfyUI 会在入队时就拒掉明显错误的图）
+        if queued.get("node_errors"):
+            detail = _format_comfy_error("/prompt", 400, queued)
+            raise ComfyError(
+                f"ComfyUI 在入队阶段就拒了这张图（prompt_id={prompt_id}）: {detail}"
+            )
+
+        if not wait:
+            return _text(
+                f"已提交（prompt_id={prompt_id}，{len(nodes)} 节点）。\n"
+                f"用 comfy_run_graph(prompt_id=\"{prompt_id}\") 接着等，能拿到探针文本；"
+                "或用 comfy_wait / comfy_result（这两条只有产物，没有探针文本）。"
+                + (f"\n{saved_note}" if saved_note else "")
+            )
+    else:
+        # 续等：只要重新记一下日志水位，别的都不做
+        mark = await take_log_mark(client)
+
+    # ---------- 4. 等结果，每秒报一次进度
+    limit = timeout if timeout is not None else config.timeout
+    deadline = time.time() + limit
+    head_notes: List[str] = []
+    if report.get("infos"):
+        head_notes.extend(report["infos"])
+    for warn in report.get("warnings") or []:
+        head_notes.append(warn)
+
+    entry: Optional[Dict[str, Any]] = None
+    parsed: Dict[str, Any] = {}
+    snapshot: Dict[str, Any] = {}
+    queue_hint = ""
+    while True:
+        entry = await client.history(prompt_id)
+        if entry:
+            parsed = parse_history_outputs(entry)
+            if parsed["completed"] or parsed["error"]:
+                break
+        if time.time() >= deadline:
+            break
+        try:
+            snapshot = await client.progress(prompt_id)
+            if on_tick is not None and not snapshot:
+                queue_hint = await _queue_hint(client, prompt_id)
+        except ComfyError:
+            snapshot = {}
+        if on_tick is not None:
+            try:
+                await on_tick(
+                    time.time() - started,
+                    describe_progress(snapshot, nodes, time.time() - started, queue_hint),
+                    interval,
+                )
+            except Exception:  # noqa: BLE001 - 进度失败不影响主流程
+                pass
+        await asyncio.sleep(max(0.05, min(interval, deadline - time.time())))
+
+    elapsed = time.time() - started
+
+    # ---------- 4a. 超时：任务还在跑，别重提交
+    if not entry or not (parsed.get("completed") or parsed.get("error")):
+        return _text(
+            f"⏳ 还在跑（已等 {elapsed:.0f} 秒，prompt_id={prompt_id}）。\n"
+            f"当前：{describe_progress(snapshot, nodes, elapsed, queue_hint)}。\n"
+            f"接着调 comfy_run_graph(prompt_id=\"{prompt_id}\") 继续等（能拿到探针），"
+            "不要重新提交，否则会白算一遍。"
+        )
+
+    probes, probe_files = collect_probe_results(nodes, entry or {})
+
+    # ---------- 4b. 失败：原样吐终端信息 + 本次日志 + 环境
+    if parsed.get("error"):
+        diagnosis = await build_diagnosis(
+            client,
+            prompt_id,
+            nodes,
+            mcp_graph.extract_error((entry or {}).get("status")) or {"message": parsed["error"]},
+            elapsed,
+            mark,
+        )
+        env = diagnosis.get("env") or {}
+        gpu = ", ".join(
+            f"{item.get('name')} {item.get('vram_total_gb')}GB"
+            for item in env.get("gpu") or []
+            if item.get("name")
+        )
+        lines = [
+            f"图执行失败（{elapsed:.1f} 秒，prompt_id={prompt_id}）",
+            "",
+            f"报错：{parsed['error']}",
+        ]
+        err = diagnosis.get("error") or {}
+        if err.get("node_id") or err.get("exception_type"):
+            lines.append(
+                f"出错节点：{err.get('node_id')}（{err.get('node_type')}）"
+                f" {err.get('exception_type')}"
+            )
+        if err.get("traceback"):
+            lines.append("")
+            lines.append("Traceback（ComfyUI 原样输出）：")
+            lines.extend(f"  {row}" for row in err["traceback"])
+        lines.append("")
+        lines.append(
+            f"环境：ComfyUI {env.get('comfyui_version')} · Python {env.get('python')} · "
+            f"PyTorch {env.get('pytorch')}" + (f" · GPU {gpu}" if gpu else "")
+        )
+        if env.get("argv"):
+            lines.append(f"启动参数：{' '.join(str(x) for x in env['argv'])}")
+        lines.append("")
+        lines.append("本次生成期间的 ComfyUI 日志：")
+        lines.append(diagnosis.get("logs") or "（没有新增日志）")
+        # 走错误响应：客户端会标红，模型也一定会看到；内容一字不少地带上。
+        raise ComfyError("\n".join(lines))
+
+    # ---------- 5. 成功：探针 + 产物
+    main_artifacts = [
+        item for item in parsed["artifacts"] if item.get("filename") not in probe_files
+    ]
+    probe_artifacts = [
+        item for item in parsed["artifacts"] if item.get("filename") in probe_files
+    ]
+    artifacts, inline = await collect_artifacts(client, config, prompt_id, main_artifacts)
+    probe_files_info, _probe_inline = await collect_artifacts(
+        client, config, prompt_id, probe_artifacts
+    )
+    by_name = {item["filename"]: item for item in probe_files_info}
+
+    blocks: List[types.ContentBlock] = []
+    text_lines = [
+        f"✅ 图跑完了（{elapsed:.1f} 秒，prompt_id={prompt_id}）",
+        f"图：{len(nodes)} 节点 / {report['stats'].get('links')} 连线 / "
+        f"输出节点 {report['stats'].get('output_nodes')}",
+    ]
+    for note in head_notes:
+        text_lines.append(f"ℹ️ {note}")
+    if saved_note:
+        text_lines.append(f"💾 {saved_note}")
+
+    if probes:
+        text_lines.append("")
+        text_lines.append(f"探针返回（{len(probes)} 个）：")
+        for probe in probes:
+            text_lines.append(f"  ◆ [{probe['label']}] 节点 {probe['node_id']}")
+            for chunk in probe["text"]:
+                for row in chunk.splitlines():
+                    text_lines.append(f"      {row}")
+            for image in probe["images"]:
+                record = by_name.get(image["filename"]) or {}
+                where = record.get("local_path") or record.get("view_url") or ""
+                text_lines.append(f"      快照: {image['filename']} {where}")
+    else:
+        text_lines.append("ℹ️ 这张图没有 MCPProbe 探针节点，所以只回产物。")
+
+    text_lines.append("")
+    if artifacts:
+        text_lines.append(
+            summarize_run(f"图（{prompt_id}）", prompt_id, parsed, artifacts, [], elapsed)
+        )
+    elif probes:
+        text_lines.append(
+            "ℹ️ 这张图没有 SaveImage / SaveVideo 这类产物节点，产物只有上面的探针快照。"
+        )
+    else:
+        text_lines.append(
+            summarize_run(f"图（{prompt_id}）", prompt_id, parsed, artifacts, [], elapsed)
+        )
+    blocks.append(types.TextContent(type="text", text="\n".join(text_lines)))
+    blocks.extend(inline)
+    return blocks
+
+
 async def run_workflow_tool(
     client: ComfyClient,
     config: Config,
@@ -1126,6 +1640,121 @@ BUILTIN_TOOLS: List[types.Tool] = [
         description="重新扫描 ComfyUI 上的工作流并刷新工具列表。在 ComfyUI 里新存了工作流后调它。",
         inputSchema={"type": "object", "properties": {}, "additionalProperties": False},
     ),
+    # ------------------------------------------------ 动态编排（当字典查节点）
+    types.Tool(
+        name="comfy_node_catalog",
+        description=(
+            "【节点字典·查】列出/搜索 ComfyUI 能用的节点。ComfyUI 有 1200+ 节点，"
+            "不要试图一次读全，按需查：\n"
+            "· 想找做某件事的节点 → query='upscale'\n"
+            "· 已有一个输出，想找谁能吃它 → accepts='IMAGE'（我要把 IMAGE 喂给谁）\n"
+            "· 想找谁能产出某个类型 → produces='LATENT'（谁能给我 LATENT）\n"
+            "· 想按分类浏览 → category='sampling'\n"
+            "每条只给摘要（输出类型 / 必须连线的输入 / 可填参数）。要看细节用 comfy_node_schema。"
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "按名字/显示名/分类/描述搜关键词。"},
+                "accepts": {"type": "string", "description": "这个节点能接受什么输入类型，如 MODEL / IMAGE / LATENT。"},
+                "produces": {"type": "string", "description": "这个节点能产出什么类型，如 IMAGE / LATENT / CONDITIONING。"},
+                "category": {"type": "string", "description": "按分类前缀过滤，如 sampling / loaders。"},
+                "limit": {"type": "integer", "description": "本页条数，默认 30，最多 200。", "default": 30},
+                "offset": {"type": "integer", "description": "分页偏移。", "default": 0},
+                "include_deprecated": {
+                    "type": "boolean",
+                    "description": "连已废弃的节点也列出来。",
+                    "default": False,
+                },
+            },
+            "additionalProperties": False,
+        },
+    ),
+    types.Tool(
+        name="comfy_node_schema",
+        description=(
+            "【节点字典·详】看一个节点的完整接口：每个输入的类型、是否能直接填值、"
+            "默认值、枚举可选值，以及输出 slot 序号。连图前先看这个，"
+            "尤其是 must_connect（这些不连就报错）和 outputs 的 index（连线要写 [id, index]）。"
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {"class": {"type": "string", "description": "节点类型名，如 KSampler。"}},
+            "required": ["class"],
+            "additionalProperties": False,
+        },
+    ),
+    types.Tool(
+        name="comfy_validate_graph",
+        description=(
+            "【连图后必做】静态校验一张 API 格式的图，不提交、不占 GPU。检查："
+            "节点是否存在、每条连线的引用和输出序号对不对、类型是否匹配、必填输入有没有漏、"
+            "枚举值是否合法、有没有环、有没有分支接不到输出。"
+            "必填输入确实要留空时写进 intentional_empty（如 '5.negative'），校验会放过它并记一条 info。"
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "graph": {
+                    "type": "object",
+                    "description": "{节点ID: {class_type, inputs}}。连线写成 inputs.foo=[\"3\", 0]。",
+                    "additionalProperties": True,
+                },
+                "intentional_empty": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "声明「故意留空」的必填输入，格式 '节点ID.输入名'。",
+                },
+            },
+            "required": ["graph"],
+            "additionalProperties": False,
+        },
+    ),
+    types.Tool(
+        name="comfy_run_graph",
+        description=(
+            "【跑自己连的图】提交、等待、把报错和产物都带回来。行为：\n"
+            "1) 先自动校验，不通过直接返回错误清单（force=true 可跳过）；\n"
+            "2) 提交后每秒回一次进度（节点 + 步数百分比）；\n"
+            "3) 图里放 MCPProbe 节点的，把这些节点当时的值原样带回来（文本 + 图像快照），"
+            "适合「只看最终视频」「看这一步的 latent」这类需求；\n"
+            "4) 失败时返回 ComfyUI 原始报错 + **本次生成期间**的终端日志 + 版本/显卡/启动参数。\n"
+            "超时不会丢结果：拿 prompt_id 再调一次继续等（能拿到探针）。"
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "graph": {
+                    "type": "object",
+                    "description": "{节点ID: {class_type, inputs}}。也可传 JSON 字符串。",
+                    "additionalProperties": True,
+                },
+                "prompt_id": {
+                    "type": "string",
+                    "description": "续等一个已提交的图（超时后用），此时不用再给 graph。",
+                },
+                "intentional_empty": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "声明「故意留空」的必填输入，格式 '节点ID.输入名'。",
+                },
+                "wait": {"type": "boolean", "description": "false 则提交完立刻返回 prompt_id。", "default": True},
+                "timeout": {"type": "number", "description": "本次等待上限（秒），默认取 COMFY_MCP_TIMEOUT。"},
+                "force": {"type": "boolean", "description": "校验不通过也强行提交（只建议调试用）。", "default": False},
+                "save_as": {
+                    "type": "string",
+                    "description": "同时把这图存成 ComfyUI 上的工作流（名字），之后可直接复用。",
+                },
+                "tool_name": {
+                    "type": "string",
+                    "description": "存成工作流时顺便注册成 MCP 工具名；没给 MCPWorkflowInput 会自动补一个。",
+                },
+                "description": {"type": "string", "description": "工具的说明文字（给未来的模型看）。"},
+                "overwrite": {"type": "boolean", "description": "同名工作流已存在时覆盖。", "default": False},
+            },
+            "additionalProperties": False,
+        },
+    ),
 ]
 
 BUILTIN_TOOL_NAMES = {tool.name for tool in BUILTIN_TOOLS}
@@ -1139,6 +1768,28 @@ def _text(payload: Any) -> List[types.ContentBlock]:
             type="text", text=json.dumps(payload, ensure_ascii=False, indent=2)
         )
     ]
+
+
+def _coerce_graph(raw: Any) -> Dict[str, Any]:
+    """graph 参数容忍两种形态：真对象，或客户端把对象序列化成的字符串。"""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ComfyError(f"graph 不是合法 JSON: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ComfyError("graph 必须是 {节点ID: {class_type, inputs}} 形式的对象")
+    return raw
+
+
+def _as_list(raw: Any) -> List[str]:
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        return [part.strip() for part in raw.split(",") if part.strip()]
+    if isinstance(raw, (list, tuple)):
+        return [str(item).strip() for item in raw if str(item).strip()]
+    return []
 
 
 # ---------------------------------------------------------------------- server
@@ -1157,13 +1808,24 @@ def build_server(client: ComfyClient, config: Config) -> Tuple[Server, WorkflowR
     session_holder: Dict[str, Any] = {"session": None}
     server_box: Dict[str, Any] = {}
 
-    async def notify_tools_changed() -> None:
+    async def _session() -> Any:
+        """拿到当前请求的 session。
+
+        2.x 的 handler 直接收 ctx.session；1.x 走装饰器，handler 只收 (name, arguments)，
+        只能从 request_context 里摸 —— 两条路都得走，否则 1.x 上进度通知会静默消失。
+        """
         session = session_holder.get("session")
+        if session is not None:
+            return session
+        try:
+            return server_box["server"].request_context.session
+        except Exception:  # noqa: BLE001 - 不在请求上下文里（或客户端太老）
+            return None
+
+    async def notify_tools_changed() -> None:
+        session = await _session()
         if session is None:
-            try:
-                session = server_box["server"].request_context.session
-            except Exception:  # noqa: BLE001
-                return
+            return
         try:
             await session.send_tool_list_changed()
         except Exception:  # noqa: BLE001
@@ -1174,8 +1836,46 @@ def build_server(client: ComfyClient, config: Config) -> Tuple[Server, WorkflowR
     # 纯 elapsed 配 None 的话大多数客户端只显示转圈，看不出还剩多久。
     tick_state = {"last": 0.0, "limit": config.timeout}
 
-    async def progress_tick(elapsed: float, status: str) -> None:
-        if elapsed - tick_state["last"] < 5:
+    async def _report_progress(elapsed: float, total: Optional[float], message: str) -> None:
+        """把进度发给客户端。两代 SDK 的接口不一样，这里都兜住。
+
+        * mcp 2.x：``ServerSession.report_progress(progress, total, message)``
+        * mcp 1.x：``ServerSession`` **没有** report_progress，得自己带
+          progressToken 调 ``send_progress_notification``；token 在请求上下文里。
+        """
+        session = await _session()
+        if session is None:
+            logger.debug("[MCP] 拿不到 session，进度通知跳过")
+            return
+        reporter = getattr(session, "report_progress", None)
+        try:
+            if reporter is not None:
+                await reporter(elapsed, total, message)
+                return
+            token = None
+            request_id = None
+            try:
+                ctx = server_box["server"].request_context
+                meta = getattr(ctx, "meta", None)
+                token = getattr(meta, "progressToken", None) if meta else None
+                request_id = getattr(ctx, "request_id", None)
+            except Exception:  # noqa: BLE001 - 不在请求上下文里
+                token = None
+            if token is None:  # 客户端没要进度，静默跳过
+                return
+            await session.send_progress_notification(
+                progress_token=token,
+                progress=elapsed,
+                total=total,
+                message=message,
+                related_request_id=request_id,
+            )
+        except Exception as exc:  # noqa: BLE001 - 客户端没开进度提示就算了
+            logger.debug("[MCP] 进度通知没发出去: %s", exc)
+
+    async def progress_tick(elapsed: float, status: str, min_interval: float = 5.0) -> None:
+        # 默认 5 秒一次就够了；动态编排那条路会传 1.0（"每秒返回进度"）。
+        if elapsed - tick_state["last"] < min_interval:
             return
         tick_state["last"] = elapsed
         limit = tick_state["limit"] or 0.0
@@ -1185,13 +1885,7 @@ def build_server(client: ComfyClient, config: Config) -> Tuple[Server, WorkflowR
         if status:
             message += f" · {status}"
         logger.info("[MCP] %s", message)
-        session = session_holder.get("session")
-        if session is None:
-            return
-        try:
-            await session.report_progress(elapsed, limit or None, message)
-        except Exception:  # noqa: BLE001 - 客户端没开进度提示就算了
-            pass
+        await _report_progress(elapsed, limit or None, message)
 
     async def handle_list_tools() -> List[types.Tool]:
         await registry.refresh()
@@ -1399,6 +2093,80 @@ def build_server(client: ComfyClient, config: Config) -> Tuple[Server, WorkflowR
             ]
             blocks.extend(inline_blocks)
             return blocks
+
+        if name == "comfy_node_catalog":
+            index = await load_node_index(client)
+            page = index.catalog(
+                query=str(args.get("query") or ""),
+                accepts=str(args.get("accepts") or ""),
+                produces=str(args.get("produces") or ""),
+                category=str(args.get("category") or ""),
+                limit=int(args.get("limit") or 30),
+                offset=int(args.get("offset") or 0),
+                include_deprecated=bool(args.get("include_deprecated")),
+            )
+            shown = len(page["nodes"])
+            head = {
+                "匹配总数": page["total"],
+                "本页": f"{page['offset'] + 1}-{page['offset'] + shown}（共 {shown} 条）",
+            }
+            if page["total"] > page["offset"] + shown:
+                head["翻页"] = f"用 offset={page['offset'] + shown} 看下一页"
+            if not page["nodes"]:
+                head["建议"] = (
+                    "没匹配到。换个关键词，或用 produces/accepts 按类型找；"
+                    "这个 ComfyUI 一共装了 %d 个节点。" % len(index)
+                )
+            return _text({**head, "nodes": page["nodes"]})
+
+        if name == "comfy_node_schema":
+            index = await load_node_index(client)
+            try:
+                schema = index.schema(str(args["class"]))
+            except KeyError as exc:
+                raise ComfyError(str(exc).strip("\"'")) from exc
+            return _text(schema)
+
+        if name == "comfy_validate_graph":
+            graph = _coerce_graph(args.get("graph"))
+            index = await load_node_index(client)
+            report = mcp_graph.validate_graph(
+                graph, index, _as_list(args.get("intentional_empty"))
+            )
+            if report["ok"]:
+                stats = report["stats"]
+                text = [
+                    f"✅ 校验通过：{stats.get('nodes')} 节点 / {stats.get('links')} 连线 / "
+                    f"{stats.get('classes')} 种节点"
+                    f"，输出节点 {stats.get('output_nodes')}",
+                    "调 comfy_run_graph 提交（同一个 graph 直接传过去就行）。",
+                ]
+                for item in report["warnings"]:
+                    text.append(f"⚠️ {item}")
+                for item in report["infos"]:
+                    text.append(f"ℹ️ {item}")
+                return _text("\n".join(text))
+            raise ComfyError(format_validation(report))
+
+        if name == "comfy_run_graph":
+            graph = _coerce_graph(args.get("graph")) if args.get("graph") else None
+            limit = float(args["timeout"]) if args.get("timeout") else config.timeout
+            tick_state["limit"] = limit
+            return await run_graph_tool(
+                client,
+                config,
+                graph,
+                intentional_empty=_as_list(args.get("intentional_empty")),
+                wait=args.get("wait", True) is not False,
+                timeout=limit,
+                force=bool(args.get("force")),
+                prompt_id=str(args.get("prompt_id") or ""),
+                save_as=str(args.get("save_as") or ""),
+                tool_name=str(args.get("tool_name") or ""),
+                description=str(args.get("description") or ""),
+                overwrite=bool(args.get("overwrite")),
+                on_tick=progress_tick,
+            )
 
         if name == "comfy_run_workflow":
             workflow_ref = str(args["workflow"])
