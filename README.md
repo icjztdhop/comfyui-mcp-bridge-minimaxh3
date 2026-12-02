@@ -310,7 +310,7 @@ mcpServers:
 
 服务器暴露两类工具：
 
-**内置工具（12 个 + 1 个连接故障诊断工具）：**
+**内置工具（16 个 + 1 个连接故障诊断工具）：**
 
 | 工具 | 作用 |
 |------|------|
@@ -326,6 +326,10 @@ mcpServers:
 | `comfy_queue_status` | 看当前队列 |
 | `comfy_interrupt` | 中断当前任务 |
 | `comfy_refresh_tools` | 重新扫描并刷新工具列表 |
+| `comfy_node_catalog` | **节点字典·查**：按名字/接受类型/产出类型/分类搜节点（1200+ 节点，只能按需查） |
+| `comfy_node_schema` | **节点字典·详**：一个节点的全部输入、默认值、枚举可选项、输出 slot 序号 |
+| `comfy_validate_graph` | **提交前校验**：连线引用、输出序号、类型、必填缺失、枚举、环、死分支 |
+| `comfy_run_graph` | **跑 agent 自己连的图**：校验 → 提交 → 每秒进度 → 探针回传 → 失败诊断包 |
 
 > `comfy_run_workflow` / `comfy_describe_workflow` 的 `workflow` 参数，
 > **工具名和文件名都认**：`minimax_h3_ref2v`（`tools/list` 里显示的名字）和
@@ -348,6 +352,40 @@ mcpServers:
    重新提交等于白算一遍；
 3. 想彻底避开客户端超时，用 `comfy_run_workflow(wait=false)` 先拿 `prompt_id`，
    再 `comfy_wait` 分段等。
+
+> `comfy_run_graph` 的进度是**每秒一条**，而且带节点名与步数：
+> `已等待 43 秒 / 上限 480 秒 · 节点 125 SamplerCustomAdvanced 8/20（40%）`。
+> 实测一次 35 节点、86.4 秒的视频生成，客户端收到 85 次进度通知。
+
+### Agent 自己连一张图（动态编排）
+
+除了「人在 ComfyUI 里搭好、AI 只填参数」，也支持「AI 现场搭图」：
+
+```
+comfy_node_catalog(produces="IMAGE")      # 谁能给我 IMAGE
+comfy_node_schema(class="KSampler")       # 它要什么、输出第几个 slot
+comfy_validate_graph(graph={...})         # 本地校验，不占 GPU
+comfy_run_graph(graph={...})              # 提交，每秒进度，探针回传
+```
+
+图用 **API 格式**（`{节点ID: {class_type, inputs}}`，连线写成 `inputs.foo=["3", 0]`），
+因为这种格式下「端点有没有连上」就是「那个引用指得到吗」，不需要第二套 links 数组。
+
+三个配套概念：
+
+* **探针 `MCPProbe`**：插在任意一条线后面，把流经的值 dump 成快照并在
+  `/history` 里登记（文本摘要 + `output/mcp_probes/*.png`）。
+  它默认直通，所以插进去不需要改下游连线。IMAGE 会给出
+  `shape / dtype / min / max / mean`（一眼看出是不是全黑），LATENT 给统计量，
+  AUDIO 存 wav，字符串原样回传。
+* **`intentional_empty=["5.negative"]`**：声明「这个必填输入是我故意留空的」，
+  校验会放过它并记一条 info；声明了但字段其实有值，会反过来提醒你声明无效。
+* **`save_as` / `tool_name`**：跑通之后顺手把这图存成 ComfyUI 上的工作流；
+  没写 `MCPWorkflowInput` 的话会自动补一个，于是它立刻变成一个新的 MCP 工具。
+
+失败时 `comfy_run_graph` 返回完整诊断包：ComfyUI 原始报错 + traceback +
+**这次生成开始之后**的终端日志增量（不是整个 log 文件）+ ComfyUI/Python/PyTorch
+版本 + 显卡型号与显存 + 启动参数。
 
 
 ---
@@ -508,7 +546,7 @@ curl -s -X POST http://127.0.0.1:8188/mcp/compile -H 'content-type: application/
 
 ## 测试
 
-四组测试都不需要 GPU / 真实 ComfyUI（集成测试里的 ComfyUI 是假的，但协议是真的）：
+六组测试都不需要 GPU / 真实 ComfyUI（集成测试里的 ComfyUI 是假的，但协议是真的）：
 
 ```bash
 # 端口扫描 + 参数注入（纯函数）：端口表、必填语义、可选支路摘除、override、类型夹取
@@ -522,6 +560,12 @@ python tests/test_mcp_server.py   # 99 项
 
 # 工作流解析：工具名 / 文件名双向认、报错里两个名字都写出来
 python tests/test_routes.py       # 15 项（需要 aiohttp，本地没装会自动跳过）
+
+# 节点索引 / 图校验 / 诊断包（纯逻辑，零依赖）
+python tests/test_graph.py        # 87 项
+
+# 动态编排链路：当字典查 → 校验 → 跑图 → 探针回传 → 失败诊断包（假 ComfyUI + 真 MCP 会话）
+python tests/test_dynamic.py      # 60 项（需要 mcp，缺依赖会自动跳过）
 ```
 
 环境：Python ≥ 3.10，MCP 服务器侧需 `mcp>=1.2` + `httpx`
@@ -542,6 +586,14 @@ python tools/e2e_smoke.py run            # 真跑一次生成，产物落 tools/
 ```
 
 它会真的起 `mcp_server.py` 子进程、真的握手、真的上传图片、真的等 GPU 出片。
+
+动态编排这一层另有三个子命令，分别验「编排闭环」「提交前的护栏」「长任务的进度与探针」：
+
+```bash
+python tools/e2e_graph.py tiny    # 从零拼一张小图（不加载权重，几秒）
+python tools/e2e_graph.py guard   # 坏图必须在提交前被拦住（零 GPU 消耗）
+python tools/e2e_graph.py real --workflow MiniMax_H3_mcp --duration 2 --timeout 480
+```
 换个工具或换批图：`--tool my_tool --images 2 --duration 3`；
 想把某个权重临时换掉（比如省磁盘的 int8 VAE）：
 
