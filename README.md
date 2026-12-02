@@ -616,14 +616,15 @@ python tools/e2e_smoke.py run            # 真跑一次生成，产物落 tools/
 
 它会真的起 `mcp_server.py` 子进程、真的握手、真的上传图片、真的等 GPU 出片。
 
-动态编排这一层另有四个子命令，分别验「编排闭环」「提交前的护栏」「长任务的进度与探针」
-「混合生成 + 参数全由 agent 指定」：
+动态编排这一层另有五个子命令，分别验「编排闭环」「提交前的护栏」「长任务的进度与探针」
+「混合生成 + 参数全由 agent 指定」「真图像模型出图再喂给视频模型」：
 
 ```bash
 python tools/e2e_graph.py tiny    # 从零拼一张小图（不加载权重，几秒）
 python tools/e2e_graph.py guard   # 坏图必须在提交前被拦住（零 GPU 消耗）
 python tools/e2e_graph.py real --workflow MiniMax_H3_mcp --duration 2 --timeout 480
 python tools/e2e_graph.py mixed --duration 0.25 --steps 8   # 生成 → 首帧 → 再生成
+python tools/e2e_graph.py sd2vid --duration 0.5 --steps 8   # SD1.5 出图 → 这张图 → 视频
 ```
 换个工具或换批图：`--tool my_tool --images 2 --duration 3`；
 想把某个权重临时换掉（比如省磁盘的 int8 VAE）：

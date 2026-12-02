@@ -541,12 +541,175 @@ async def cmd_mixed(args) -> int:
     return 0
 
 
+SD_EXPR = "max(5, round(a * 24)) + (5 - (max(5, round(a * 24)) % 17)) % 17"
+
+
+async def cmd_sd2vid(args) -> int:
+    """真图像模型出图 → 同一张图直接喂给视频模型（一条 DAG，中间不落盘）。
+
+    这是 ``mixed`` 的升级版：``mixed`` 用"视频首帧"充当图片（那台机器没有图像模型），
+    这里第一段换成真正的 SD1.5 checkpoint。两段在**同一个 prompt** 里，
+    中间那张图没有 SaveImage、没有 LoadImage，靠 ``ref_images.ref_image_0`` 直连。
+    """
+    print("=== sd2vid：SD1.5 文生图 → 这张图 → MiniMax 图生视频 ===")
+    async with Session(args.timeout) as s:
+        models = (payload(await s.call("comfy_list_models", {})) or {}).get("模型") or {}
+        ckpt = pick(models.get("checkpoints", {}).get("files") or [], args.ckpt)
+        unet = pick(models.get("diffusion_models", {}).get("files") or [], "minimax")
+        clip = pick(models.get("text_encoders", {}).get("files") or [], "qwen", "minimax")
+        vaes = models.get("vae", {}).get("files") or []
+        video_vae, audio_vae = pick(vaes, "video"), pick(vaes, "audio")
+        check("查到图像 checkpoint", bool(ckpt), ckpt)
+        check("查到视频 unet", bool(unet), unet)
+        check("查到文本编码器", bool(clip), clip)
+        check("查到视频/音频 VAE", bool(video_vae and audio_vae), (video_vae, audio_vae))
+        if not (ckpt and unet and clip and video_vae and audio_vae):
+            print("!! 模型不全，先装齐再跑")
+            return 1
+
+        graph: Dict[str, Any] = {
+            # ---------- 第一段：SD1.5 出图（512×512 方形，和下面的视频比例一致）
+            "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": ckpt}},
+            "2": {
+                "class_type": "CLIPTextEncode",
+                "inputs": {
+                    "clip": ["1", 1],
+                    "text": "a white ceramic mug on a light wooden table, soft sunlight from "
+                    "a window, shallow depth of field, photographic, clean, no text",
+                },
+            },
+            "3": {
+                "class_type": "CLIPTextEncode",
+                "inputs": {"clip": ["1", 1], "text": "lowres, blurry, watermark, text, deformed"},
+            },
+            "4": {"class_type": "EmptyLatentImage", "inputs": {"width": 512, "height": 512, "batch_size": 1}},
+            "5": {
+                "class_type": "KSampler",
+                "inputs": {
+                    "model": ["1", 0],
+                    "positive": ["2", 0],
+                    "negative": ["3", 0],
+                    "latent_image": ["4", 0],
+                    "seed": int(args.seed),
+                    "steps": int(args.sd_steps),
+                    "cfg": 7.5,
+                    "sampler_name": "euler",
+                    "scheduler": "normal",
+                    "denoise": 1.0,
+                },
+            },
+            "6": {"class_type": "VAEDecode", "inputs": {"samples": ["5", 0], "vae": ["1", 2]}},
+            "7": {
+                "class_type": "MCPProbe",
+                "inputs": {"label": "sd_image", "value": ["6", 0], "max_images": 1},
+            },
+            # ---------- 第二段：MiniMax 拿上一段那张图当参考图
+            "10": {"class_type": "UNETLoader", "inputs": {"unet_name": unet, "weight_dtype": "default"}},
+            "11": {"class_type": "CLIPLoader", "inputs": {"clip_name": clip, "type": "minimax", "device": "default"}},
+            "12": {"class_type": "VAELoader", "inputs": {"vae_name": video_vae}},
+            "13": {"class_type": "VAELoader", "inputs": {"vae_name": audio_vae}},
+            "14": {
+                "class_type": "MiniMaxH3ReferenceToVideo",
+                "inputs": {
+                    "clip": ["11", 0],
+                    "vae": ["12", 0],
+                    "audio_vae": ["13", 0],
+                    "ref_images.ref_image_0": ["6", 0],
+                    "prompt": "<ref_image_0>就是这个画面：白色陶瓷马克杯放在浅色木桌上，窗外柔和阳光斜射。"
+                    "保持主体、材质、光线与构图不变，镜头缓慢推近并轻微上摇，画面干净无文字。",
+                    "width": 448,
+                    "height": 448,
+                    "length": ["15", 1],
+                    "ref_image_size": "match",
+                },
+            },
+            "15": {
+                "class_type": "ComfyMathExpression",
+                "inputs": {"values.a": ["16", 0], "expression": SD_EXPR},
+            },
+            "16": {"class_type": "MCPFloatInput", "inputs": {"name": "seconds", "value": float(args.duration)}},
+            "17": {"class_type": "BasicGuider", "inputs": {"model": ["10", 0], "conditioning": ["14", 0]}},
+            "18": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "res_multistep"}},
+            "19": {
+                "class_type": "BasicScheduler",
+                "inputs": {"model": ["10", 0], "scheduler": "simple", "steps": int(args.steps), "denoise": 1.0},
+            },
+            "20": {"class_type": "RandomNoise", "inputs": {"noise_seed": int(args.seed) + 1}},
+            "21": {
+                "class_type": "SamplerCustomAdvanced",
+                "inputs": {
+                    "noise": ["20", 0],
+                    "guider": ["17", 0],
+                    "sampler": ["18", 0],
+                    "sigmas": ["19", 0],
+                    "latent_image": ["14", 1],
+                },
+            },
+            "22": {"class_type": "VAEDecode", "inputs": {"samples": ["21", 0], "vae": ["12", 0]}},
+            "23": {"class_type": "VAEDecodeAudio", "inputs": {"samples": ["21", 0], "vae": ["13", 0]}},
+            "24": {
+                "class_type": "CreateVideo",
+                "inputs": {"images": ["22", 0], "audio": ["23", 0], "fps": 24.0, "bit_depth": 8},
+            },
+            "25": {
+                "class_type": "SaveVideo",
+                "inputs": {
+                    "video": ["24", 0],
+                    "filename_prefix": "video/mcp_sd2vid",
+                    "format": "auto",
+                    "format.codec": "auto",
+                    "codec": "auto",
+                },
+            },
+            "26": {
+                "class_type": "MCPProbe",
+                "inputs": {"label": "video_frame", "value": ["22", 0], "max_images": 1},
+            },
+        }
+        print(f"  出图: {ckpt} @512x512 {args.sd_steps} 步")
+        print(f"  生视频: {unet} @448x448 {args.steps} 步 {args.duration}s seed={args.seed}")
+
+        result = await s.call("comfy_validate_graph", {"graph": graph})
+        check("校验通过", not is_error(result), "" if not is_error(result) else text_of(result)[:800])
+        if is_error(result):
+            return 1
+        text = text_of(result)
+        check("两套模型都被认成模型文件", "checkpoints=" in text and "diffusion_models=" in text, text[:400])
+
+        print("  提交（图像 + 视频两段，看进度）…")
+        s.t0 = time.time()
+        result = await s.call("comfy_run_graph", {"graph": graph, "timeout": float(args.timeout)}, progress=True)
+        elapsed = time.time() - s.t0
+        text = text_of(result)
+        print(text)
+        print(f"\n=== 用时 {elapsed:.1f}s，进度回调 {s.ticks} 次 ===")
+        check("执行成功", not is_error(result), "" if not is_error(result) else text[:900])
+        check("进度回调不止一次", s.ticks >= 2, s.ticks)
+        check("出图探针回来了", "◆ [sd_image]" in text, text[:400])
+        check("视频帧探针回来了", "◆ [video_frame]" in text, text[:400])
+        check("视频产物在", ".mp4" in text, "")
+        check("回显里同时有图像和视频两套模型", "checkpoints=" in text and "vae=" in text, "")
+        check("回显 seed 与步数", f"5.seed={args.seed}" in text and f"5.steps={args.sd_steps}" in text, "")
+
+        for block in result.content:
+            if getattr(block, "type", "") == "image":
+                raw = base64.b64decode(block.data)
+                path = os.path.join(OUT_DIR, "sd2vid_frame.png")
+                with open(path, "wb") as handle:
+                    handle.write(raw)
+                print(f"  首帧 -> {path} ({len(raw)}B)")
+                break
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["tiny", "guard", "real", "mixed"])
+    ap.add_argument("cmd", choices=["tiny", "guard", "real", "mixed", "sd2vid"])
     ap.add_argument("--workflow", default="minimax_h3_ref2v")
-    ap.add_argument("--duration", type=float, default=2.0, help="mixed 子命令里指第一段的秒数")
-    ap.add_argument("--steps", type=int, default=8, help="mixed 的采样步数（agent 自己定）")
+    ap.add_argument("--duration", type=float, default=2.0, help="mixed/sd2vid 里指视频秒数")
+    ap.add_argument("--steps", type=int, default=8, help="视频采样步数（agent 自己定）")
+    ap.add_argument("--sd-steps", type=int, default=20, help="sd2vid 里出图的步数")
+    ap.add_argument("--ckpt", default="stable-diffusion", help="sd2vid 挑 checkpoint 的关键词")
     ap.add_argument("--seed", type=int, default=0, help="0 表示每次随机（避免命中 ComfyUI 执行缓存）")
     ap.add_argument("--timeout", default="600")
     a = ap.parse_args()
@@ -559,6 +722,8 @@ def main() -> int:
         asyncio.run(cmd_guard())
     elif a.cmd == "mixed":
         asyncio.run(cmd_mixed(a))
+    elif a.cmd == "sd2vid":
+        asyncio.run(cmd_sd2vid(a))
     else:
         asyncio.run(cmd_real(a))
 
