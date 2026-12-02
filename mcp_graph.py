@@ -34,6 +34,70 @@ _MAX_ERRORS_SHOWN = 20
 _DESC_LIMIT = 120
 _OPTIONS_LIMIT = 40
 
+# ---------------------------------------------------------------- 模型文件
+#
+# 模型文件不是"某个节点特有"的：同一批 lora 会被 `lora_name`、`lora_1_name` …
+# `lora_50_name` 几十个输入复用，光看节点定义根本分不清"这是 lora 还是 vae"。
+# 所以两件事分开做：
+#   1. 选项全是模型文件名 → 认出来（不看输入名就能认，最可靠）；
+#   2. 归到哪个目录 → 先按输入名猜，再用 /models/<folder> 的真实文件表纠正。
+MODEL_EXTENSIONS = (
+    ".safetensors", ".sft", ".ckpt", ".pt", ".pth", ".bin",
+    ".gguf", ".onnx", ".pkl", ".engine", ".pt2",
+)
+
+# 输入名 → ComfyUI 模型目录名。猜不到就留空，绝不硬塞。
+MODEL_FOLDER_ALIASES = {
+    "ckpt_name": "checkpoints",
+    "checkpoint_name": "checkpoints",
+    "lora_name": "loras",
+    "vae_name": "vae",
+    "unet_name": "diffusion_models",
+    "diffusion_model_name": "diffusion_models",
+    "clip_name": "text_encoders",
+    "clip_name1": "text_encoders",
+    "clip_name2": "text_encoders",
+    "clip_name3": "text_encoders",
+    "clip_name4": "text_encoders",
+    "t5_name": "t5",
+    "control_net_name": "controlnet",
+    "controlnet_name": "controlnet",
+    "upscale_model_name": "upscale_models",
+    "style_model_name": "style_models",
+    "gligen_name": "gligen",
+    "hypernetwork_name": "hypernetworks",
+    "photomaker_model_name": "photomaker",
+    "clip_vision_name": "clip_vision",
+    "bbox_detector": "ultralytics_bbox",
+    "segm_detector": "ultralytics_segm",
+    "pose_estimator": "ultralytics",
+    "sam_model_name": "sams",
+    "ipadapter_file": "ipadapter",
+    "instantid_file": "instantid",
+    "pulid_file": "pulid",
+    "embedding_name": "embeddings",
+}
+
+# 输入名里带这些词根就往对应目录猜（别名表没命中时的兜底，顺序有意义）
+_MODEL_STEM_HINTS = (
+    ("clip_vision", "clip_vision"),
+    ("control_net", "controlnet"),
+    ("controlnet", "controlnet"),
+    ("upscale", "upscale_models"),
+    ("hypernetwork", "hypernetworks"),
+    ("photomaker", "photomaker"),
+    ("diffusion", "diffusion_models"),
+    ("embedding", "embeddings"),
+    ("checkpoint", "checkpoints"),
+    ("unet", "diffusion_models"),
+    ("lora", "loras"),
+    ("ckpt", "checkpoints"),
+    ("clip", "text_encoders"),
+    ("vae", "vae"),
+    ("style", "style_models"),
+    ("gligen", "gligen"),
+)
+
 
 # ------------------------------------------------------------------ 类型工具
 
@@ -73,6 +137,29 @@ def is_wildcard_type(type_name: str) -> bool:
     return type_name in WILDCARD_TYPES or type_name.startswith(DYNAMIC_TYPE_PREFIXES)
 
 
+def autogrow_required_children(opts: Dict[str, Any]) -> List[str]:
+    """可增长输入组（``COMFY_AUTOGROW_V3``）至少要有哪几个子字段。
+
+    ``ComfyMathExpression`` 的 ``values`` 是 ``min: 1`` + ``names: [a,b,c…]``，
+    只写 ``values.b`` 会被 ComfyUI 拒掉：``Required input is missing a``。
+    因为子字段是**按位**对齐的 —— 想给第二个值，就得先有第一个。
+    静态校验不查这个，就会等到入队才失败（真机上确实踩到了）。
+    """
+    template = opts.get("template")
+    if not isinstance(template, dict):
+        template = {}
+    minimum = template.get("min", opts.get("min", 0))
+    if not isinstance(minimum, int) or minimum <= 0:
+        return []
+    names = template.get("names") or opts.get("names")
+    if isinstance(names, list) and names:
+        return [str(name) for name in names[:minimum]]
+    prefix = template.get("prefix") or opts.get("prefix")
+    if isinstance(prefix, str) and prefix:
+        return [f"{prefix}{index}" for index in range(minimum)]
+    return []
+
+
 def types_compatible(source: str, target: str) -> bool:
     """连线类型是否兼容。``*`` 和各种 ``COMFY_*_V3`` 是 ComfyUI 的通配。"""
     if source == target:
@@ -80,6 +167,46 @@ def types_compatible(source: str, target: str) -> bool:
     if is_wildcard_type(source) or is_wildcard_type(target):
         return True
     return False
+
+
+# ------------------------------------------------------------ 模型文件识别
+
+
+def looks_like_model_file(value: Any) -> bool:
+    return isinstance(value, str) and value.lower().endswith(MODEL_EXTENSIONS)
+
+
+def model_files_in(options: Any) -> Optional[List[str]]:
+    """从选项里挑出模型文件；一个都对不上就返回 None。
+
+    比"看输入名猜"可靠得多：``stage_a``、``model``、``lora_7_name`` 这类怪名字
+    靠文件名后缀照样认得出来。
+
+    注意别要求"全是文件":  ``vae_name`` 的选项是
+    ``["...audio_vae_fp32.safetensors", "...video_vae_fp16.safetensors", "pixel_space"]`` ——
+    夹了一个非文件的哨兵值。只要里面真有模型文件，这个输入就该被认出来，
+    否则整类 VAE 都会漏掉。
+    """
+    if not isinstance(options, (list, tuple)) or not options:
+        return None
+    files = [str(item) for item in options if looks_like_model_file(item)]
+    return files or None
+
+
+def model_folder_hint(input_name: str, class_name: str = "") -> str:
+    """猜这个输入要的模型放在哪个目录（猜不到返回空串，别当真）。"""
+    name = (input_name or "").strip().lower()
+    if not name:
+        return ""
+    # lora_1_name → lora_name、vae_name_3 → vae_name
+    squeezed = re.sub(r"_\d+", "", name)
+    for candidate in (name, squeezed, re.sub(r"\d+$", "", name)):
+        if candidate in MODEL_FOLDER_ALIASES:
+            return MODEL_FOLDER_ALIASES[candidate]
+    for stem, folder in _MODEL_STEM_HINTS:
+        if stem in name:
+            return folder
+    return ""
 
 
 # ------------------------------------------------------------------ 节点索引
@@ -92,6 +219,7 @@ class NodeIndex:
         self.raw: Dict[str, Any] = object_info if isinstance(object_info, dict) else {}
         self._inputs_cache: Dict[str, Dict[str, Dict[str, Any]]] = {}
         self._outputs_cache: Dict[str, List[Dict[str, Any]]] = {}
+        self._model_cache: Optional[Dict[str, Dict[str, Any]]] = None
 
     # ---------------------------------------------------------- 基础访问
     def __len__(self) -> int:
@@ -181,11 +309,21 @@ class NodeIndex:
                             item["options_dynamic"] = True
                     else:
                         item["options"] = raw
+                    # 选项全是 .safetensors/.ckpt 这类 → 这就是"挑一个模型文件"的输入。
+                    # 分开记 model_files（全量，不受 options 展示上限影响）+ model_kind（目录）。
+                    files = model_files_in(item.get("options"))
+                    if files:
+                        item["model_files"] = files
+                        item["model_kind"] = model_folder_hint(name, class_name)
                 for key in ("default", "min", "max", "step"):
                     if key in opts:
                         item[key] = opts[key]
                 if opts.get("multiline"):
                     item["multiline"] = True
+                if type_name.startswith("COMFY_AUTOGROW"):
+                    grow = autogrow_required_children(opts)
+                    if grow:
+                        item["grow_required"] = grow
                 tip = opts.get("tooltip")
                 if isinstance(tip, str) and tip:
                     item["tip"] = tip[:160]
@@ -200,6 +338,44 @@ class NodeIndex:
     def display_name(self, class_name: str) -> str:
         info = self.raw.get(class_name) or {}
         return str(info.get("display_name") or class_name)
+
+    # ------------------------------------------------------------ 模型文件
+    def model_inputs(self) -> Dict[str, Dict[str, Any]]:
+        """反向索引：``{输入名: {kind, files, used_by}}``。
+
+        为什么按**输入名**分组而不是按节点：同一批 lora 会被 ``lora_name`` 和
+        ``lora_1_name`` … ``lora_50_name`` 几十个输入复用，按节点看会得到几十份
+        重复答案；按输入名看，agent 一次就知道"这个位置能填哪些文件"。
+        """
+        if self._model_cache is not None:
+            return self._model_cache
+
+        buckets: Dict[str, Dict[str, Any]] = {}
+        for class_name in self.classes:
+            for name, item in self.inputs(class_name).items():
+                files = item.get("model_files")
+                if files is None:
+                    continue
+                bucket = buckets.get(name)
+                if bucket is None:
+                    bucket = {"kind": item.get("model_kind") or "", "files": [], "used_by": []}
+                    buckets[name] = bucket
+                if not bucket["kind"] and item.get("model_kind"):
+                    bucket["kind"] = item["model_kind"]
+                for path in files:
+                    if path not in bucket["files"]:
+                        bucket["files"].append(path)
+                bucket["used_by"].append({"class": class_name, "input": name})
+
+        for bucket in buckets.values():
+            bucket["files_total"] = len(bucket["files"])
+            bucket["used_by_total"] = len(bucket["used_by"])
+        self._model_cache = buckets
+        return buckets
+
+    def model_kind_of(self, class_name: str, input_name: str) -> str:
+        item = self.inputs(class_name).get(input_name.split(".", 1)[0]) or {}
+        return item.get("model_kind") or ""
 
     # ------------------------------------------------------------ 目录查询
     def catalog(
@@ -304,6 +480,12 @@ class NodeIndex:
                 entry["options"] = options[:_OPTIONS_LIMIT]
                 if len(options) > _OPTIONS_LIMIT:
                     entry["options_total"] = len(options)
+            # 模型文件输入：告诉 agent 这是哪一类模型、总共有几个可选，
+            # 免得它以为 options 被截断了就是全部。
+            if "model_files" in item:
+                entry["model_files_total"] = len(item["model_files"])
+                if item.get("model_kind"):
+                    entry["model_kind"] = item["model_kind"]
             for key in ("default", "min", "max", "step", "multiline", "tip", "options_dynamic"):
                 if key in item:
                     entry[key] = item[key]
@@ -323,6 +505,311 @@ class NodeIndex:
             "deprecated": bool(info.get("deprecated")),
             "experimental": bool(info.get("experimental")),
         }
+
+
+# ------------------------------------------------------------ 模型清单汇总
+
+
+def resolve_model_kinds(
+    buckets: Dict[str, Dict[str, Any]], folders: Optional[Dict[str, List[str]]]
+) -> Dict[str, str]:
+    """用 ``/models/<folder>`` 的真实文件表纠正"这个输入属于哪类模型"。
+
+    输入名猜出来的 kind 只是提示（``model_name`` 这种名字根本猜不出来）。
+    但文件是被 ComfyUI 从某个目录列出来的，一个文件名同时出现在两个目录里的
+    概率极低 —— 反查目录比猜名字可靠。覆盖不过半就不下结论。
+    """
+    if not folders:
+        return {}
+    owner: Dict[str, set] = {}
+    for folder, files in (folders or {}).items():
+        for path in files or []:
+            owner.setdefault(str(path), set()).add(str(folder))
+
+    kinds: Dict[str, str] = {}
+    for name, bucket in (buckets or {}).items():
+        files = [path for path in (bucket.get("files") or []) if path]
+        if not files:
+            continue
+        tally: Dict[str, int] = {}
+        for path in files:
+            for folder in owner.get(path, ()):
+                tally[folder] = tally.get(folder, 0) + 1
+        if not tally:
+            continue
+        best = max(tally.items(), key=lambda kv: kv[1])
+        if best[1] * 2 >= len(files):
+            kinds[name] = best[0]
+    return kinds
+
+
+def model_inventory(
+    index: NodeIndex,
+    folders: Optional[Dict[str, List[str]]] = None,
+    query: str = "",
+    kind: str = "",
+    include_empty: bool = False,
+    limit: int = 40,
+) -> Dict[str, Any]:
+    """把"能填哪些模型文件"整理成一张 agent 能直接用的表。
+
+    ``folders`` 给 ``{目录: [文件]}``（来自 ``/models``），没有也能跑 —— 那时
+    只能靠 object_info 的选项，好处是照样说得清"这个输入能填什么"。
+    """
+    needle = (query or "").strip().lower()
+    want_kind = (kind or "").strip().lower()
+    buckets = index.model_inputs()
+    resolved = resolve_model_kinds(buckets, folders)
+
+    # 同一种模型（同 kind + 同文件集）合并：lora_name / lora_1_name … lora_50_name
+    # 是五十个输入、一份答案，分开列只会把有用的信息淹掉。
+    groups: Dict[Tuple[str, Tuple[str, ...]], Dict[str, Any]] = {}
+    for name in sorted(buckets):
+        bucket = buckets[name]
+        kind_name = resolved.get(name) or bucket.get("kind") or ""
+        signature = (kind_name, tuple(sorted(bucket["files"])))
+        group = groups.get(signature)
+        if group is None:
+            group = {
+                "kind": kind_name,
+                "files": list(bucket["files"]),
+                "inputs": [],
+                "nodes": [],
+            }
+            groups[signature] = group
+        group["inputs"].append(name)
+        for entry in bucket["used_by"]:
+            if entry["class"] not in group["nodes"]:
+                group["nodes"].append(entry["class"])
+
+    shown: Dict[str, Any] = {}
+    matched_files = 0
+    for signature in sorted(groups, key=lambda sig: (sig[0], sig[1])):
+        group = groups[signature]
+        kind_name = group["kind"]
+        if want_kind and want_kind not in kind_name.lower():
+            continue
+        files = group["files"]
+        if needle:
+            files = [path for path in files if needle in path.lower()]
+            if not files:
+                continue
+        matched_files += len(files)
+        key = kind_name or "未识别目录"
+        # 同一个 kind 下可能有好几组（比如两个不同的 lora 输入集），合并展示
+        holder = shown.get(key)
+        if holder is None:
+            holder = shown[key] = {"files": [], "inputs": [], "nodes": [], "files_total": 0}
+        for path in files:
+            if path not in holder["files"]:
+                holder["files"].append(path)
+        for name in group["inputs"]:
+            if name not in holder["inputs"]:
+                holder["inputs"].append(name)
+        for class_name in group["nodes"]:
+            if class_name not in holder["nodes"]:
+                holder["nodes"].append(class_name)
+        holder["files_total"] = len(holder["files"])
+
+    # 文件太多时按 limit 截断，但保留总数，别让 agent 以为就这么多
+    trimmed: Dict[str, Any] = {}
+    for key, holder in sorted(shown.items()):
+        entry = dict(holder)
+        if len(entry["files"]) > limit:
+            entry["files"] = entry["files"][:limit]
+            entry["files_shown"] = limit
+        if len(entry["inputs"]) > 12:
+            entry["inputs"] = entry["inputs"][:12]
+            entry["inputs_total"] = len(holder["inputs"])
+        trimmed[key] = entry
+
+    report: Dict[str, Any] = {"模型": trimmed, "匹配文件数": matched_files}
+    if not trimmed:
+        report["建议"] = (
+            "没有匹配的模型文件。去掉 query/kind 再看一次；"
+            "或者这个 ComfyUI 上真的没装这类模型。"
+        )
+        return report
+
+    if folders:
+        known = {path for files in folders.values() for path in (files or [])}
+        claimed = {path for bucket in buckets.values() for path in bucket["files"]}
+        orphan = sorted(known - claimed)
+        if orphan:
+            report["磁盘上有但没节点能选"] = orphan[:limit]
+            if len(orphan) > limit:
+                report["磁盘上有但没节点能选总数"] = len(orphan)
+        if include_empty:
+            empty = sorted(name for name, files in folders.items() if not files)
+            if empty:
+                report["空目录（没装这类模型）"] = empty
+    return report
+
+
+# ------------------------------------------------------- 一次生成用了什么参数
+
+# 这些字段名值得回显给用户对账：模型 / 提示词 / seed / 步数 / 尺寸 / 时长 / 采样器
+_PARAM_KEYWORDS = (
+    "prompt", "text", "seed", "step", "cfg", "sampler", "scheduler", "sigma",
+    "denoise", "width", "height", "length", "duration", "fps", "frame", "batch",
+    "strength", "scale", "guidance", "shift", "temperature", "top_k", "top_p",
+    "weight_dtype", "dtype", "precision", "crf", "format", "codec", "motion",
+    "negative", "positive", "audio", "volume", "quality", "resolution", "size",
+)
+_CARRIER_PREFIXES = (
+    "MCP", "Primitive", "ComfyMath", "ComfyNumber", "ComfyInt", "ComfyFloat",
+    "ComfyString", "ComfyBool", "String", "Int", "Float", "Boolean", "Seed",
+)
+_CARRIER_CLASSES = frozenset(
+    {"RandomNoise", "PrimitiveNode", "Note", "INTConstant", "FLOATConstant",
+     "STRINGConstant", "Reroute", "SimpleMath", "ComfyMathExpression"}
+)
+_PARAM_TEXT_LIMIT = 160
+
+
+def _is_carrier(class_name: str) -> bool:
+    """只负责"带一个值"的节点（MCPFloatInput、PrimitiveInt、ComfyMathExpression…）"""
+    return class_name in _CARRIER_CLASSES or class_name.startswith(_CARRIER_PREFIXES)
+
+
+def _worth_showing(field_name: str) -> bool:
+    low = (field_name or "").lower()
+    return any(word in low for word in _PARAM_KEYWORDS)
+
+
+def _short(value: Any, limit: int = _PARAM_TEXT_LIMIT) -> Any:
+    if isinstance(value, str) and len(value) > limit:
+        return value[:limit] + "…"
+    return value
+
+
+def _carrier_detail(
+    nodes: Dict[str, Dict[str, Any]], node_id: str, depth: int = 3, seen: Tuple[str, ...] = ()
+) -> List[str]:
+    """把一串"只带值"的节点摊平成 ``expression='a * 24', value=5.0``。
+
+    混合生成里 length 常常是 ``ComfyMathExpression(a=5.0)`` 算出来的，
+    只回显"连到 11 号节点"没用 —— 得看到 5.0 才知道这次到底是几秒。
+    """
+    if depth <= 0 or node_id in seen:
+        return []
+    node = nodes.get(node_id) or {}
+    parts: List[str] = []
+    for name, value in (node.get("inputs") or {}).items():
+        if is_link(value):
+            src_id = str(value[0])
+            src_class = str((nodes.get(src_id) or {}).get("class_type") or "")
+            if not _is_carrier(src_class):
+                continue
+            parts.extend(_carrier_detail(nodes, src_id, depth - 1, seen + (node_id,)))
+        else:
+            parts.append(f"{name}={_short(value, 60)!r}")
+    return parts
+
+
+def graph_params(graph: Any, index: NodeIndex) -> Dict[str, Any]:
+    """把"这次到底用了什么"摊开：模型文件 + 关键参数 + 连线的来源。
+
+    agent 声称"完全控制所有参数"，那就得能**对账**：跑完回显模型版本、seed、
+    步数、提示词、时长，连浮点表达式（length = a * 24 + 5）也要能看见，
+    否则混合生成出了问题根本无从判断是哪一环。
+    """
+    nodes = normalize_api_graph(graph)
+
+    models: Dict[str, List[str]] = {}
+    params: Dict[str, Dict[str, Any]] = {}
+    for node_id, node in nodes.items():
+        class_name = str(node.get("class_type") or "")
+        if not index.has(class_name):
+            continue
+        idefs = index.inputs(class_name)
+        picked: Dict[str, Any] = {}
+        for name, value in (node.get("inputs") or {}).items():
+            base = name.split(".", 1)[0]
+            item = idefs.get(base) or {}
+            if "model_files" in item and isinstance(value, str):
+                kind_name = item.get("model_kind") or "model"
+                bucket = models.setdefault(kind_name, [])
+                if value not in bucket:
+                    bucket.append(value)
+                # 不再重复写进 params：上面"模型："那行已经列全了，
+                # 参数行留给真正要对账的数字（seed/步数/尺寸/时长）。
+                continue
+            if is_link(value):
+                if not (_worth_showing(base) or item.get("model_files")):
+                    continue
+                src_id = str(value[0])
+                src = nodes.get(src_id) or {}
+                src_class = str(src.get("class_type") or "")
+                note = f"←{src_id} {src_class}".strip()
+                detail = _carrier_detail(nodes, src_id) if _is_carrier(src_class) else []
+                if detail:
+                    note += "(" + ", ".join(detail) + ")"
+                picked[name] = note
+                continue
+            if _worth_showing(base) or _is_carrier(class_name):
+                picked[name] = _short(value)
+        if picked:
+            params[node_id] = {"class": class_name, "values": picked}
+
+    return {
+        "models": {kind: files for kind, files in sorted(models.items())},
+        "params": params,
+        "nodes": len(nodes),
+    }
+
+
+def _fmt_param(node_id: str, name: str, value: Any) -> str:
+    label = f"{node_id}.{name}"
+    if isinstance(value, str) and value.startswith("←"):
+        return f"{label} {value}"
+    return f"{label}={value!r}"
+
+
+# 参数行太挤时会截断，先保证"事后最想核对的那几个"在前
+_PARAM_PRIORITY = ("seed", "steps", "duration", "length", "fps", "width", "height",
+                   "prompt", "text", "cfg", "sampler", "scheduler")
+
+
+def _param_rank(name: str) -> int:
+    low = (name or "").lower()
+    for index, word in enumerate(_PARAM_PRIORITY):
+        if word in low:
+            return index
+    return len(_PARAM_PRIORITY)
+
+
+def format_params(report: Dict[str, Any], param_limit: int = 16) -> List[str]:
+    """把 :func:`graph_params` 压成给人看的几行。"""
+    lines: List[str] = []
+    models = report.get("models") or {}
+    if models:
+        pieces = []
+        for kind_name, files in models.items():
+            # 同一类有多个文件（video vae + audio vae）时并成一段，少占地方
+            if kind_name == "model":
+                pieces.append(", ".join(files))
+            else:
+                pieces.append(f"{kind_name}={', '.join(files)}")
+        lines.append("模型：" + " · ".join(pieces))
+
+    params = report.get("params") or {}
+    rows: List[tuple] = []
+    for node_id, entry in params.items():
+        order = int(node_id) if str(node_id).isdigit() else 0
+        for name, value in (entry.get("values") or {}).items():
+            rows.append((_param_rank(name), order, node_id, name, value))
+    rows.sort(key=lambda row: (row[0], row[1], row[3]))
+
+    flat = [
+        _fmt_param(node_id, name, value)
+        for _rank, _order, node_id, name, value in rows[:param_limit]
+    ]
+    if flat:
+        lines.append("参数：" + " · ".join(flat))
+        if len(rows) > len(flat):
+            lines.append(f"（另有 {len(rows) - len(flat)} 个参数没列出）")
+    return lines
 
 
 # -------------------------------------------------------------------- 校验
@@ -534,6 +1021,25 @@ def validate_graph(
                     f"节点 {node_id}.{name}: 必填输入没连也没给值（需要 {item['type']}）"
                 )
 
+        # 可增长输入组：min>=1 时前几个子字段是"按位"必须有的
+        for name, item in idefs.items():
+            required_children = item.get("grow_required") or []
+            if not required_children:
+                continue
+            if f"{node_id}.{name}" in intentional:
+                used_intentional.add(f"{node_id}.{name}")
+                infos.append(f"节点 {node_id}.{name}: 整个输入组按要求留空（{item['type']}）")
+                continue
+            missing = [
+                child for child in required_children if f"{name}.{child}" not in inputs
+            ]
+            if missing:
+                want = "、".join(f"'{name}.{child}'" for child in missing)
+                errors.append(
+                    f"节点 {node_id}.{name}: 这个可增长输入组至少要给 {want}"
+                    f"（子字段按位对齐：要给第 2 个，得先给第 1 个）"
+                )
+
         for name, value in inputs.items():
             # 点号子字段：父类型是动态组/动态组合，子字段的类型由节点自己在运行时定，
             # 静态检查既不该报"未知输入"，也不该按父类型去校验它的值。
@@ -555,10 +1061,25 @@ def validate_graph(
             if expected == "COMBO" and "options" in item:
                 options = [opt for opt in item["options"] if isinstance(opt, (str, int, float))]
                 if options and value not in options:
-                    sample = options[:6]
-                    errors.append(
-                        f"节点 {node_id}.{name}: {value!r} 不在可选项里（例如 {sample}）"
-                    )
+                    if "model_files" in item:
+                        # 模型文件写错是最常见的一类错：名字长、版本多、差一个后缀就不对。
+                        # 直接把数量、样例和"最像的那个"一起说出来，比让人自己翻列表快。
+                        kind_hint = (
+                            f"（{item['model_kind']}）" if item.get("model_kind") else ""
+                        )
+                        close = difflib.get_close_matches(
+                            str(value), [str(opt) for opt in options], n=2, cutoff=0.6
+                        )
+                        errors.append(
+                            f"节点 {node_id}.{name}: 没有 {value!r} 这个模型文件{kind_hint}；"
+                            f"这台机器上共 {len(options)} 个可选，例如 {options[:4]}"
+                            + (f"（最接近的是 {close}）" if close else "")
+                        )
+                    else:
+                        sample = options[:6]
+                        errors.append(
+                            f"节点 {node_id}.{name}: {value!r} 不在可选项里（例如 {sample}）"
+                        )
             elif expected in ("INT", "FLOAT") and actual not in ("INT", "FLOAT"):
                 warnings.append(
                     f"节点 {node_id}.{name}: 期望 {expected}，实际是 {actual}"
@@ -603,6 +1124,24 @@ def validate_graph(
         )
 
     shown_errors = errors[:_MAX_ERRORS_SHOWN]
+    stats: Dict[str, Any] = {
+        "nodes": len(nodes),
+        "links": sum(
+            1
+            for node in nodes.values()
+            for value in (node.get("inputs") or {}).values()
+            if is_link(value)
+        ),
+        "classes": len({str(node.get("class_type") or "") for node in nodes.values()}),
+        "output_nodes": output_nodes,
+        "unreachable": dead,
+        "intentional_empty": sorted(intentional),
+    }
+    # 提交前就让 agent 看见"待会儿会加载哪些模型"，跑挂了也好对账
+    try:
+        stats["models"] = graph_params(nodes, index)["models"]
+    except Exception:  # noqa: BLE001 - 统计附加信息，坏了不影响校验结论
+        pass
     return {
         "ok": not errors,
         "errors": shown_errors,
@@ -610,19 +1149,7 @@ def validate_graph(
         "warnings": warnings[:_MAX_ERRORS_SHOWN],
         "warnings_total": len(warnings),
         "infos": infos[:_MAX_ERRORS_SHOWN],
-        "stats": {
-            "nodes": len(nodes),
-            "links": sum(
-                1
-                for node in nodes.values()
-                for value in (node.get("inputs") or {}).values()
-                if is_link(value)
-            ),
-            "classes": len({str(node.get("class_type") or "") for node in nodes.values()}),
-            "output_nodes": output_nodes,
-            "unreachable": dead,
-            "intentional_empty": sorted(intentional),
-        },
+        "stats": stats,
     }
 
 

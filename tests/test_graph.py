@@ -140,7 +140,7 @@ FAKE_INFO = {
         "input": {
             "required": {
                 "expression": ["STRING", {"default": "a + b", "multiline": True}],
-                "values": ["COMFY_AUTOGROW_V3", {"template": {"names": ["a", "b"]}}],
+                "values": ["COMFY_AUTOGROW_V3", {"template": {"names": ["a", "b"], "min": 1}}],
             }
         },
         "output": ["FLOAT", "INT", "BOOLEAN"],
@@ -407,6 +407,24 @@ def test_validate_v3_dynamic():
     check("动态组合标记成 options_dynamic", fmt.get("options_dynamic") is True, fmt)
     check("不把结构体塞进 options", "options" not in fmt, fmt)
 
+    # 可增长输入组的 min：只给 values.b 会被 ComfyUI 拒掉（真机踩过）
+    check("记下 min>=1 要求的前 N 个子字段", index.inputs("MathExpression")["values"].get("grow_required") == ["a"])
+    graph = {
+        "1": {"class_type": "EmptyLatentImage", "inputs": {"width": 64, "height": 64, "batch_size": 1}},
+        "2": {"class_type": "SwitchNode", "inputs": {"switch": True, "on_false": ["1", 0], "on_true": ["1", 0]}},
+        "3": {"class_type": "MathExpression", "inputs": {"expression": "b * 2", "values.b": ["2", 0]}},
+    }
+    result = G.validate_graph(graph, index)
+    check(
+        "跳过第 1 个子字段要报错",
+        not result["ok"] and any("values.a" in e for e in result["errors"]),
+        result["errors"],
+    )
+    check("错误里说清是按位对齐", any("按位" in e for e in result["errors"]), result["errors"])
+    result = G.validate_graph(graph, index, intentional_empty=["3.values"])
+    check("声明整个组留空可以放过", result["ok"], result["errors"])
+    check("留空有 info 记录", any("3.values" in i for i in result["infos"]), result["infos"])
+
 
 def test_validate_unreachable():
     print("\n[6] 分支没接到输出")
@@ -501,6 +519,154 @@ def test_diagnosis_helpers():
     check("成功状态没有错误", G.extract_error({"status_str": "success", "messages": []}) is None)
 
 
+def test_model_inventory():
+    print("\n[9] 模型文件识别与清单")
+    check("认得出 .safetensors", G.looks_like_model_file("a.safetensors"))
+    check("认得出 .gguf", G.looks_like_model_file("x/y.GGUF"), "大小写也要认")
+    check("不把枚举值当模型", not G.looks_like_model_file("euler"))
+    check("全模型文件才成立", G.model_files_in(["a.ckpt", "b.pth"]) == ["a.ckpt", "b.pth"])
+    check(
+        "夹了一个非文件哨兵也认得出来（vae_name 的 pixel_space）",
+        G.model_files_in(["a.safetensors", "b.safetensors", "pixel_space"])
+        == ["a.safetensors", "b.safetensors"],
+    )
+    check("一个模型文件都没有就不算", G.model_files_in(["euler", "dpmpp_2m"]) is None)
+    check("空列表不算", G.model_files_in([]) is None)
+    check("不传也不算", G.model_files_in(None) is None)
+
+    check("ckpt_name → checkpoints", G.model_folder_hint("ckpt_name") == "checkpoints")
+    check("lora_3_name 也能猜", G.model_folder_hint("lora_3_name") == "loras")
+    check("vae_name_7 也能猜", G.model_folder_hint("vae_name_7") == "vae")
+    check("unet_name → diffusion_models", G.model_folder_hint("unet_name") == "diffusion_models")
+    check("clip_name1 → text_encoders", G.model_folder_hint("clip_name1") == "text_encoders")
+    check("靠词根兜底: audio_encoder_model", G.model_folder_hint("my_lora_file") == "loras")
+    check("猜不出就留空", G.model_folder_hint("model_name") == "")
+
+    index = G.NodeIndex(FAKE_INFO)
+    ckpt = index.inputs("CheckpointLoaderSimple")["ckpt_name"]
+    check("选项全是模型文件 → 标成模型输入", ckpt.get("model_files") == ["a.safetensors", "b.safetensors"], ckpt)
+    check("同时给出目录猜测", ckpt.get("model_kind") == "checkpoints", ckpt.get("model_kind"))
+    sampler = index.inputs("KSampler")["sampler_name"]
+    check("枚举输入不会被误标", "model_files" not in sampler, sampler)
+
+    buckets = index.model_inputs()
+    check("反向索引按输入名分桶", set(buckets) == {"ckpt_name"}, buckets.keys())
+    check("桶里有文件", buckets["ckpt_name"]["files_total"] == 2)
+    check("桶里记住谁在用", buckets["ckpt_name"]["used_by"][0]["class"] == "CheckpointLoaderSimple")
+    check("第二次取走缓存", index.model_inputs() is buckets)
+    check("单独查某个节点的模型类别", index.model_kind_of("CheckpointLoaderSimple", "ckpt_name") == "checkpoints")
+
+    schema = index.schema("CheckpointLoaderSimple")
+    entry = [item for item in schema["inputs"] if item["name"] == "ckpt_name"][0]
+    check("schema 里标出模型总数", entry.get("model_files_total") == 2, entry)
+    check("schema 里标出目录", entry.get("model_kind") == "checkpoints", entry)
+
+    # 用 /models 的真实文件表纠正猜错的 kind
+    folders = {
+        "diffusion_models": ["a.safetensors", "b.safetensors"],
+        "loras": ["l1.safetensors"],
+        "vae": [],
+    }
+    weird = G.NodeIndex(
+        {
+            "Odd": {
+                "input": {"required": {"model_name": [["a.safetensors", "b.safetensors"], {}]}},
+                "output": ["MODEL"],
+            }
+        }
+    )
+    check("凭名字猜不出目录", weird.model_inputs()["model_name"]["kind"] == "")
+    resolved = G.resolve_model_kinds(weird.model_inputs(), folders)
+    check("靠文件表反查出目录", resolved.get("model_name") == "diffusion_models", resolved)
+
+    report = G.model_inventory(index, folders, include_empty=True)
+    models = report["模型"]
+    check("按目录归类", set(models) == {"diffusion_models"}, models.keys())
+    check("列了文件", models["diffusion_models"]["files"] == ["a.safetensors", "b.safetensors"])
+    check("列了能填在哪", models["diffusion_models"]["inputs"] == ["ckpt_name"])
+    check("列了哪些节点在用", models["diffusion_models"]["nodes"] == ["CheckpointLoaderSimple"])
+    check("空目录单独提示", report.get("空目录（没装这类模型）") == ["vae"], report.get("空目录（没装这类模型）"))
+    check("没被节点认领的文件也报出来", report.get("磁盘上有但没节点能选") == ["l1.safetensors"], report)
+
+    filtered = G.model_inventory(index, folders, query="b.safe")
+    check("按文件名过滤", filtered["模型"]["diffusion_models"]["files"] == ["b.safetensors"], filtered)
+    check("过滤后计数也跟着变", filtered["匹配文件数"] == 1, filtered["匹配文件数"])
+    nothing = G.model_inventory(index, folders, query="不存在的模型")
+    check("没有匹配时给建议", "建议" in nothing, nothing)
+    check("纯节点定义也能出清单（没有 /models）", G.model_inventory(index)["模型"]["checkpoints"]["files_total"] == 2)
+    check("按目录筛选", set(G.model_inventory(index, folders, kind="loras")["模型"]) == set(), "loras 没有节点输入")
+
+
+def test_graph_params():
+    print("\n[10] 一次生成用了什么参数")
+    index = G.NodeIndex(FAKE_INFO)
+    graph = {
+        "1": {
+            "class_type": "CheckpointLoaderSimple",
+            "inputs": {"ckpt_name": "a.safetensors"},
+        },
+        "2": {"class_type": "CLIPTextEncode", "inputs": {"text": "a cat on a desk", "clip": ["1", 1]}},
+        "3": {
+            "class_type": "KSampler",
+            "inputs": {
+                "model": ["1", 0],
+                "positive": ["2", 0],
+                "negative": ["2", 0],
+                "latent_image": ["4", 0],
+                "seed": 12345,
+                "steps": 20,
+                "cfg": 7.5,
+                "sampler_name": "euler",
+                "scheduler": "normal",
+                "denoise": 1.0,
+            },
+        },
+        "4": {"class_type": "EmptyLatentImage", "inputs": {"width": 512, "height": 768, "batch_size": 1}},
+    }
+    report = G.graph_params(graph, index)
+    check("模型归到目录下", report["models"] == {"checkpoints": ["a.safetensors"]}, report["models"])
+    params = report["params"]
+    check("记录了 seed", params["3"]["values"].get("seed") == 12345, params.get("3"))
+    check("记录了步数", params["3"]["values"].get("steps") == 20)
+    check("记录了 cfg", params["3"]["values"].get("cfg") == 7.5)
+    check("记录了宽高", params["4"]["values"] == {"width": 512, "height": 768, "batch_size": 1}, params.get("4"))
+    check("记录了提示词", params["2"]["values"].get("text") == "a cat on a desk")
+    check("模型文件不重复占参数行", "1" not in params or "ckpt_name" not in params["1"]["values"], params.get("1"))
+    check("连线的字段标出来源", params["3"]["values"].get("positive") == "←2 CLIPTextEncode", params["3"].get("values"))
+    check("普通模型连线不重复占位", "model" not in params["3"]["values"], params["3"]["values"])
+
+    lines = G.format_params(report)
+    check("第一行是模型", lines[0].startswith("模型：checkpoints=a.safetensors"), lines[:1])
+    check("第二行是参数", "3.seed=12345" in lines[1], lines[1:2])
+
+    # 浮点运算：length = a * 24 + 5，agent 必须看得见表达式和 a 的值
+    expr_info = dict(FAKE_INFO)
+    expr_info["ComfyMathExpression"] = {
+        "input": {"required": {"expression": ["STRING", {"default": "a"}], "a": ["FLOAT", {"default": 0.0}]}},
+        "output": ["INT", "FLOAT"],
+        "output_name": ["INT", "FLOAT"],
+    }
+    expr_info["MCPFloatInput"] = {
+        "input": {"required": {"value": ["FLOAT", {"default": 0.0}], "label": ["STRING", {"default": ""}]}},
+        "output": ["FLOAT"],
+    }
+    expr_info["MiniMaxLike"] = {
+        "input": {"required": {"length": ["INT", {"default": 124}], "prompt": ["STRING", {"default": ""}]}},
+        "output": ["LATENT"],
+    }
+    expr_index = G.NodeIndex(expr_info)
+    mixed = {
+        "10": {"class_type": "MCPFloatInput", "inputs": {"value": 5.0, "label": "秒数"}},
+        "11": {"class_type": "ComfyMathExpression", "inputs": {"expression": "a * 24", "a": ["10", 0]}},
+        "12": {"class_type": "MiniMaxLike", "inputs": {"length": ["11", 0], "prompt": "a cat"}},
+    }
+    mixed_report = G.graph_params(mixed, expr_index)
+    length_note = mixed_report["params"]["12"]["values"]["length"]
+    check("连线值带出表达式", "ComfyMathExpression" in length_note, length_note)
+    check("表达式里的 a=5.0 也摊开", "5.0" in length_note, length_note)
+    check("纯值节点自己的参数也记下", mixed_report["params"]["10"]["values"].get("label") == "秒数")
+
+
 def main():
     for fn in (
         test_type_helpers,
@@ -512,6 +678,8 @@ def main():
         test_validate_unreachable,
         test_validate_shape,
         test_diagnosis_helpers,
+        test_model_inventory,
+        test_graph_params,
     ):
         fn()
     print(f"\n{'-' * 46}\n{PASSED} 通过, {FAILED} 失败")
