@@ -419,6 +419,40 @@ comfy_list_models(kind="diffusion_models")
 
 ---
 
+## 给 agent 的上手包
+
+上面这些是给**人**看的：协议怎么设计、路由怎么挂、UI→API 怎么转。
+一个 agent 不需要这些，它需要「用户说了这句话，我该调哪个工具、什么顺序、哪些事别做」。
+
+那个东西在 [`skill/comfyui-mcp-bridge-agent/`](skill/comfyui-mcp-bridge-agent/)：
+
+```
+SKILL.md            入口（约 250 行）—— 意图路由、三条路径、五条铁律
+references/         按需查：工具手册 / API 图 / 实测边界 / 排障
+recipes/            照抄能跑：现成工作流 / 自己连图 / 混合生成
+scripts/doctor.py   一条命令摸清环境（只读，零依赖）
+```
+
+装法：把目录拷进 `~/.workbuddy/skills/`（或任何客户端的 skills 目录）。
+打包分发：`python tools/pack_skill.py` → 出一个可直接解压安装的 zip。
+
+`doctor.py` 的真实输出：
+
+```
+控制面    ✅ 插件 v1.0.0，72ms
+ComfyUI   ✅ 0.33.0 · torch 2.13.0+cu130
+显卡      NVIDIA L20     显存 43.3 / 44.6 GB 已用，剩 1.3 GB
+工作流    1 个可当工具用  · minimax_h3_ref2v (12 个参数)
+判断
+  ✅ 混合生成可跑（有图像 checkpoint，可出图后直接喂视频）
+  ❓ 磁盘没查 —— 需要 SSH 上服务器 `df -h`
+```
+
+包里那张 24 节点的混合生成图**和 `tools/e2e_graph.py sd2vid` 跑通的是同一张**
+（24 节点 / 31 连线，已用真实 `/object_info` 逐个输入名核对过）。
+
+---
+
 ## 编写一张「可被 AI 调用」的工作流
 
 在 ComfyUI 界面里：
