@@ -203,8 +203,26 @@ WorkflowSpec(
 
 报错消息会额外指出哪些端口有残留旧值，并提示"不想每次都传就把 `required_port` 取消勾选"。
 
-非必填端口的行为相反：传 `None` 表示"不覆盖，用节点上的默认值"；传空字符串则
-**照样写入**（空的负面提示词是合法需求，不能被旧值顶回来）。
+非必填的**标量**端口（int/float/bool/text）行为相反：传 `None` 表示"不覆盖，用节点上的
+默认值"；传空字符串则**照样写入**（空的负面提示词是合法需求，不能被旧值顶回来）。
+
+### 5.2.1 可选图片端口：不传 = 摘掉支路
+
+非必填的**图片**端口，只要有"没给"（键不存在 / `None` / 空串 / 空列表），就把那条支路
+从图里摘掉：断开所有指向该端口节点的连线，并把端口节点本身删掉。
+
+理由很实际：参考图这类输入，「少一张」和「给一张空白图」是两种完全不同的语义。
+
+- 摘掉 → 下游 Autogrow 输入组（`ref_images.ref_image_N`）少一个条目，模型只按实际给出的
+  参考图做条件；
+- 塞一张 1×1 或全黑图 → 那也是一张"参考图"，会进 tokenizer、进每一层采样，
+  既污染条件又拖慢速度。
+
+实现见 `ports._prune_branch()`。编译时可传 `prune_optional: false` 退回老行为
+（保留节点、让 `source` 留空，通常紧接着就会因为"没有可用图片"执行失败）。
+
+摘除动作会写进 `notes`，例如：
+`可选端口 'ref_image_5' 没传值，已把这条参考支路从图里摘掉（断开 1 处连线）`。
 
 ### 5.3 override 逃生通道
 
@@ -362,9 +380,11 @@ widget 值按 `object_info` 里的输入顺序对位填入；连线输入写成 
 **核心接口。** 工作流 + 参数 → 可直接 POST 给 `/prompt` 的 API prompt。
 
 ```json
-{"workflow": "名称|路径|内联JSON|内联对象", "inputs": {...}, "overrides": {...}, "strict": true}
+{"workflow": "名称|路径|内联JSON|内联对象", "inputs": {...}, "overrides": {...}, "strict": true, "prune_optional": true}
 ```
 → `{"ok": true, "prompt": {...}, "notes": [...], "warnings": [...], "output_kind": "video"}`
+
+`prune_optional`（默认 `true`）控制"可选图片端口不传值时是否摘掉支路"，见 §5.2.1。
 
 ### `POST /mcp/upload`
 把 base64 / URL 图片存进 ComfyUI `input` 目录，返回可复用的文件名。
@@ -398,6 +418,12 @@ widget 值按 `object_info` 里的输入顺序对位填入；连线输入写成 
 工具名冲突时自动加 `_2`、`_3` 后缀。工作流列表带 10 秒 TTL 缓存；
 注册/删除工作流后强制刷新并发 `notifications/tools/list_changed`。
 
+> **两套名字都认**：工具名来自 `MCPWorkflowInput.tool_name`（如 `minimax_h3_ref2v`），
+> 工作流名来自文件名（如 `MiniMax_H3_mcp`），两者通常不同。
+> `/mcp/compile`、`/mcp/run`、`/mcp/workflows/{name}` 和 MCP 侧的
+> `comfy_run_workflow(workflow=...)` 先用文件名匹配，再回退到「读一遍 JSON 看
+> `MCPWorkflowInput.tool_name`」，所以传哪个都能解析；报错时两个名字都会列出来。
+
 调用流程：
 
 ```
@@ -419,7 +445,8 @@ widget 值按 `object_info` 里的输入顺序对位填入；连线输入写成 
 | `comfy_upload_image` | 上传图片到 input 目录 |
 | `comfy_list_input_images` | 列出已有素材 |
 | `comfy_run_workflow` | 通用逃生通道，支持 `overrides` |
-| `comfy_result` | 按 `prompt_id` 取结果（超时后继续拿，不用重提交） |
+| `comfy_result` | 按 `prompt_id` 非阻塞看一眼结果 |
+| `comfy_wait` | 阻塞等一个已提交任务并取产物（长任务分段等待） |
 | `comfy_queue_status` | 队列状态 |
 | `comfy_interrupt` | 中断当前任务 |
 | `comfy_refresh_tools` | 强制刷新工具列表 |
@@ -433,12 +460,14 @@ widget 值按 `object_info` 里的输入顺序对位填入；连线输入写成 
 | 产物类型 | 处理 |
 | --- | --- |
 | 图片 | 下载落盘 + **内联成 `ImageContent` 返回给模型看**（默认最多 4 张、单张 ≤ 4MB） |
-| 视频 / 音频 / 其他 | 下载落盘，返回本地路径 + 在线 `view` 链接 |
+| 视频 | 下载落盘 + 返回路径/链接，并用 `ffmpeg` 抽首帧内联（`COMFY_MCP_VIDEO_POSTER=1`）。找不到可用的 ffmpeg 时不静默：结果文本里会明确写「没抽出首帧封面」并说明怎么修 |
+| 音频 / 其他 | 下载落盘，返回本地路径 + 在线 `view` 链接 |
 
 落盘名格式 `{prompt_id前8位}_{子目录}_{原文件名}`，避免不同任务互相覆盖，
 同时剥掉路径分隔符防目录穿越。
 
 **图片内联是关键设计**：模型能真的"看到"自己生成的图，才能判断要不要调参数重试。
+视频同理——抽一帧当封面，模型才有依据判断"画面对不对"，否则它只能拿到一个 mp4 路径。
 
 ### 9.4 本地图片自动上传
 
@@ -451,6 +480,24 @@ MCP 服务器和 ComfyUI 可能不在同一台机器上。此时模型给的本�
 - `always` / `never` —— 强制开关
 
 判定"本地文件"的条件是保守的：非 URL/data URI/多行、且 `os.path.isfile()` 为真。
+
+### 9.5 长任务：进度、超时、续等
+
+视频生成动辄 3-10 分钟，而 MCP 客户端自带的工具调用超时通常只有几分钟，
+所以「一次调用把结果等回来」并不可靠。这里的策略是**把"还在跑"和"失败"彻底分开**：
+
+1. **进度**：等待期间每 5 秒调一次 `session.report_progress(elapsed, limit, msg)`，
+   `progress` 是已等待秒数，`total` 是**本次等待的上限**（`comfy_wait` 取 `timeout`，
+   其余取 `COMFY_MCP_TIMEOUT`），`msg` 形如
+   `已等待 120 秒 / 上限 900 秒 · 正在执行` / `排队中，前面还有 1 个任务`。
+   给 `total` 而不是 `None`，客户端才画得出进度条；否则只能干转圈。
+   客户端没申请进度 token 时该调用是 no-op，不会报错。
+2. **超时不算失败**：撞上 `COMFY_MCP_TIMEOUT` 时**不抛错**，返回
+   `⏳ … prompt_id=xxx` 并提示用 `comfy_wait` 续等。任务还在 GPU 上跑，
+   重提交会白算一遍——这是最容易踩的坑。
+3. **分段等待**：`comfy_run_workflow(wait=false)` 先拿 `prompt_id`，
+   再 `comfy_wait(prompt_id, timeout)` 多次短等，彻底避开客户端超时。
+4. **不重复提交**：`comfy_result` 只看不提交，`comfy_wait` 用同一个 `prompt_id` 续等。
 
 ---
 
@@ -470,3 +517,8 @@ MCP 服务器和 ComfyUI 可能不在同一台机器上。此时模型给的本�
 - **ComfyUI**：控制面只依赖 `NODE_CLASS_MAPPINGS`、`folder_paths` 和 aiohttp
   路由注册这几个长期稳定的点；执行走官方 HTTP 接口。
   `POST /mcp/run` 是唯一碰内部结构的地方，且做了降级。
+- **节点元信息**：UI 格式工作流若只带位置化 `widgets_values`（没有 `widgets_values_named`），
+  参数名只能靠 `object_info` 还原。ComfyUI 0.3x 起大量内置节点改成了
+  `io.ComfyNode` 架构，没有 `INPUT_TYPES()`，所以 `build_object_info()` 会优先走
+  `GET_NODE_INFO_V1()` 拿 V1 结构，传统节点仍读 `INPUT_TYPES()`——
+  漏掉这条分支的表现是"编译不报错，但整块参数悄悄变回默认值"。

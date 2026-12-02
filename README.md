@@ -128,10 +128,19 @@ python mcp_server.py
 | `COMFY_MCP_UPLOAD_LOCAL` | 本地图片自动上传：`auto`/`always`/`never` | `auto` |
 | `COMFY_MCP_TOOL_PREFIX` | 给工作流工具名加前缀 | 空 |
 | `COMFY_MCP_REFRESH_TTL` | 工具列表刷新间隔（秒） | `10` |
+| `COMFY_MCP_VIDEO_POSTER` | 视频产物抽首帧内联给模型看（需要本机有能跑的 `ffmpeg`；抽不到会在结果里明确提示，不静默） | `1` |
+| `COMFY_HTTP_TRUST_ENV` | 是否让 httpx 吃 `http_proxy`/`https_proxy` 环境变量 | `0` |
+| `COMFY_PROXY` | 只给 ComfyUI 请求用的代理，如 `http://127.0.0.1:7897` | 空 |
 | `COMFY_MCP_LOG` | 日志级别（写 stderr，不污染 stdio 通道） | `INFO` |
 
 `COMFY_MCP_UPLOAD_LOCAL=auto` 时：ComfyUI 在别的机器上才自动把本机图片上传，
 本机则直接传路径，省流量。
+
+> **为什么要单独管代理**：ComfyUI 常挂在非标准端口（8188），一旦被本机全局代理
+> （clash / 沙箱代理 / `http_proxy`）劫持，表现是「TCP 连上了但立刻断开」或
+> `Empty reply from server`，看起来像服务挂了。所以这里默认 **`trust_env=0`**，
+> 要过代理请显式写 `COMFY_PROXY`。命中这类错误时，返回文本会直接点名这条原因。
+
 
 ---
 
@@ -282,7 +291,7 @@ mcpServers:
 
 服务器暴露两类工具：
 
-**内置工具（11 个 + 1 个连接故障诊断工具）：**
+**内置工具（12 个 + 1 个连接故障诊断工具）：**
 
 | 工具 | 作用 |
 |------|------|
@@ -293,14 +302,34 @@ mcpServers:
 | `comfy_upload_image` | 上传图片到 ComfyUI input 目录，返回可复用文件名 |
 | `comfy_list_input_images` | 列出 input 目录已有图片 |
 | `comfy_run_workflow` | 通用通道：按名跑任意工作流 + `overrides` 改任意节点参数 |
-| `comfy_result` | 按 `prompt_id` 取结果（等待超时后继续拿，不重提） |
+| `comfy_result` | 按 `prompt_id` 非阻塞看一眼结果 |
+| `comfy_wait` | **阻塞等一个已提交的任务并取产物**（视频这类几分钟的任务，配合 `wait=false` 用） |
 | `comfy_queue_status` | 看当前队列 |
 | `comfy_interrupt` | 中断当前任务 |
 | `comfy_refresh_tools` | 重新扫描并刷新工具列表 |
 
+> `comfy_run_workflow` / `comfy_describe_workflow` 的 `workflow` 参数，
+> **工具名和文件名都认**：`minimax_h3_ref2v`（`tools/list` 里显示的名字）和
+> `MiniMax_H3_mcp`（磁盘上的文件名）指向同一张工作流。两者本来就不同名，
+> 早先只认文件名，照着工具名回填会拿到一个「明明列出来了却说找不到」的 404。
+
 **工作流工具（每张带 `MCPWorkflowInput` 的工作流一个）：**
 如 `minimax_h3_ref2v(prompt, ref_image_0, ref_image_1, duration=..., ...)`。
 模型通常直接调这个，**不用**走 `comfy_run_workflow`。
+
+### 生成很慢时会发生什么
+
+视频动辄 3-10 分钟，而 MCP 客户端自己的工具调用往往有超时。所以：
+
+1. 等待期间服务端每 5 秒发一次 MCP 进度通知
+   （`已等待 120 秒 / 上限 900 秒 · 正在执行`）。`progress` 是已等待秒数，
+   `total` 是这次等待的上限 —— 客户端支持进度条时能直接看出「还要不要等」；
+2. 真撞上 `COMFY_MCP_TIMEOUT` **不会报错**，而是返回
+   `⏳ … prompt_id=xxx`，并提示用 `comfy_wait` 续等 —— 任务还在 GPU 上跑，
+   重新提交等于白算一遍；
+3. 想彻底避开客户端超时，用 `comfy_run_workflow(wait=false)` 先拿 `prompt_id`，
+   再 `comfy_wait` 分段等。
+
 
 ---
 
@@ -324,29 +353,164 @@ mcpServers:
 不会沿用节点上残留的旧值 —— 否则模型漏传 `prompt` 时会拿上次保存的提示词静默出片，
 生成一个看着正常、参数却全错的结果。
 
+**可选图片端口语义（同样重要）：** 没勾 `required_port` 的图片端口，**不传值就把那条
+支路从图里摘掉** —— 断开下游连线、连端口节点一起删掉。参考图这种输入「少一张」和
+「给一张空白图」是两回事：摘掉才是模型想要的（只用传进来的那几张参考图），塞一张
+全黑图只会污染条件、拖慢采样。要退回「沿用节点旧值」的老行为，编译时传
+`prune_optional: false`。
+
 > 也可以在别处构造好工作流 JSON，直接让 AI 调 `comfy_register_workflow` 动态注册，
 > 不必每次都进 ComfyUI 界面。支持 UI 格式（界面保存的）和 API 格式。
 
-参考实现见 [`examples/MiniMax_H3_mcp.json`](examples/MiniMax_H3_mcp.json)。
+参考实现见 [`mcp_workflows/MiniMax_H3_mcp.json`](mcp_workflows/MiniMax_H3_mcp.json)。
+
+---
+
+## 在一台干净的 GPU 机器上跑通（实测记录）
+
+下面是 2026-12 在 **阿里云 L20（46GB 显存 / 62GB 内存 / 60GB 磁盘）+ ComfyUI 0.33
++ torch 2.13.0+cu130** 上从零到出片的完整路径，命令可直接复用。
+
+### 1. 拿 ComfyUI：用 ModelScope 直链，别从 GitHub 拉
+
+ModelScope 上有打包好的便携包（自带 Python 3.10 + torch cu130，装好即用）：
+
+```bash
+# 6.6GB，国内直连约 100MB/s；解压后 10.8GB
+curl -L -o comfy_portable_cuda13.zip \
+  'https://www.modelscope.cn/models/HOPStudio/comfyui-minimax/resolve/master/comfy_portable_cuda13.zip'
+unzip -q comfy_portable_cuda13.zip -d /root
+
+cd /root/comfy_portable/ComfyUI
+LD_LIBRARY_PATH=/root/comfy_portable/python/lib \
+  /root/comfy_portable/python/bin/python3 main.py --listen 0.0.0.0 --port 8188
+```
+
+> 便携包已含 ComfyUI-Manager / Easy-Use / IPAdapter / controlnet_aux 等常用节点，
+> 但 **不含任何大模型权重**，MiniMax-H3 的权重得另外拉（下一步）。
+
+### 2. 装本插件
+
+```bash
+cd /root/comfy_portable/ComfyUI/custom_nodes
+git clone --depth 1 https://github.com/icjztdhop/comfyui-mcp-bridge-minimaxh3.git comfyui-mcp-bridge
+# 重启 ComfyUI，日志里应看到：
+#   [MCP Bridge] 控制面路由已挂载于 /mcp/*
+#   [MCP Bridge] 已注册 6 个节点: ...
+curl -s http://127.0.0.1:8188/mcp/ping        # {"ok":true,"pong":true,...}
+```
+
+### 3. 拉 MiniMax-H3 权重（约 42GB，磁盘要留够）
+
+`Comfy-Org/MiniMax-H3` 在 ModelScope 有完整镜像（和 HF 同一批文件，国内直连快）。
+示例工作流用到的 5 个文件：
+
+| 放到 | 文件 | 体积 |
+|------|------|------|
+| `models/diffusion_models/` | `minimax_h3_ref2va_pruned_int8_convrot.safetensors` | 21.0 GB |
+| `models/text_encoders/` | `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors` | 15.7 GB |
+| `models/vae/` | `minimax_h3_video_vae_fp16.safetensors` | 5.2 GB |
+| `models/vae/` | `minimax_h3_audio_vae_fp32.safetensors` | 0.6 GB |
+| `models/loras/` | `minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors` | 1.9 GB |
+
+批量下载（带断点续传 + 体积校验）：
+
+```bash
+BASE=https://www.modelscope.cn/models/Comfy-Org/MiniMax-H3/resolve/master
+M=/root/comfy_portable/ComfyUI/models
+for p in \
+  diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+  text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors \
+  vae/minimax_h3_video_vae_fp16.safetensors \
+  vae/minimax_h3_audio_vae_fp32.safetensors \
+  loras/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors ; do
+  mkdir -p "$M/$(dirname "$p")"
+  curl -L -C - --retry 5 -o "$M/$p" "$BASE/$p"
+done
+```
+
+- `int8_convrot` 需要 cu130 的 torch（便携包就是），比 fp16 省一半显存。
+- 磁盘紧的话把 `video_vae_fp16` 换成 `minimax_h3_video_vae_int8_convrot.safetensors`（2.8GB），
+  编译时用 `overrides` 改一下就行，不必改工作流：
+  `{"119.vae_name": "minimax_h3_video_vae_int8_convrot.safetensors"}`
+- 60GB 盘装完这些剩约 4GB，够出片但不宽裕；权重别下一堆 bf16 变体。
+
+### 4. 验证链路（不接 AI，先 curl）
+
+```bash
+# 工具是否被发现
+curl -s http://127.0.0.1:8188/mcp/workflows | python3 -m json.tool | head -40
+
+# 只编译不生成：看参数有没有正确注入、没传的参考图有没有被摘掉
+curl -s -X POST http://127.0.0.1:8188/mcp/compile -H 'content-type: application/json' -d '{
+  "workflow": "MiniMax_H3_mcp",
+  "inputs": {"prompt": "a cat stretching in morning light", "ref_image_0": "a.png", "ref_image_1": "b.png", "duration": 5}
+}' | python3 -m json.tool | grep -E '"ok"|ref_images|摘掉'
+```
+
+编译通过（`"ok": true`，且 notes 里说明可选参考图被摘除）就说明桥接这一半是好的，
+剩下的失败只可能是权重缺失或显存不足 —— 报错里会直接点出是哪个节点、哪个文件。
+
+### 5. 接上 AI
+
+见上文「WorkBuddy / Claude Desktop / Cursor」各节，`COMFY_URL` 填这台机器的地址即可。
+
+### 6. 端到端实测记录（L20 46GB / 62GB RAM / 60GB 盘）
+
+真正跑通、输入输出都对得上的三组数据（`fast_mode=true`、8 张参考图、864×480）：
+
+| `duration` | 帧数 | 实际时长 | 端到端耗时 | 文件 |
+|-----------|------|---------|-----------|------|
+| 2 | 56 | 2.33 s | 33 秒 | 165 KB |
+| 5 | 124 | 5.17 s | 59 / 62 秒 | 363 KB |
+
+- 输出都带音轨（AAC），分辨率由工作流的 `ResolutionSelector` 决定（16:9 → 864×480）；
+- **显存峰值 45,386 MiB（≈44.3 GB）**：46GB 的 L20 基本被吃满。
+  也就是说这个组合（int8 unet + 15.7GB nvfp4 文本编码器 + fp16 VAE）**别指望塞进 24GB 卡**；
+  小卡得往更激进的量化走（`minimax_h3_ref2va_pruned_w6a8` unet + `int8_convrot` 文本编码器），
+  这条路径本机没实测，只按文件体积推的，上手前先自己试一趟；
+- 8 张图自动上传到 `input/mcp_inputs/ref_image_N_<hash>.png`，同图复用不打乱缓存。
+
+`duration → 帧数` 由工作流里的表达式节点算，公式是
+`max(5, round(d*24)) + (5 - max(5, round(d*24)) % 17) % 17` —— 也就是向上对齐到
+「`%17 == 5`」的帧数。所以**实际时长会比 `duration` 略长**：
+2 秒 → 2.33 秒，5 秒 → 5.17 秒，10 秒 → 10.12 秒。上表两行都实测对上了。
+
+跑这一趟顺带挖出并修掉了三个真实问题（都是「单测全绿但实际用不了」的类型）：
+
+1. `comfy_run_workflow` 只认工作流文件名，不认工具名 → 404（见上文提示框）；
+2. Windows 上 WinGet 版 ffmpeg 在 `Links\ffmpeg.EXE` 是个 **0 字节 app-alias 占位符**，
+   `shutil.which` 会把它当答案返回，`subprocess` 一启动就 `WinError 193`，
+   于是「视频首帧预览」永远静默失效。现在会跳过 0 字节候选、并去
+   `WinGet\Packages\...\bin\ffmpeg.exe` 里捞真身；
+3. 进度通知的 `total` 一直是 `None`，客户端只能显示转圈，看不出「上限多少秒」。
 
 ---
 
 ## 测试
 
-测试分两半，都不需要 GPU / 真实 ComfyUI：
+四组测试都不需要 GPU / 真实 ComfyUI（集成测试里的 ComfyUI 是假的，但协议是真的）：
 
 ```bash
-# 端口扫描 + 参数注入（纯函数）
-python tests/test_ports.py        # 56 项
-python tests/test_convert.py      # 33 项
+# 端口扫描 + 参数注入（纯函数）：端口表、必填语义、可选支路摘除、override、类型夹取
+python tests/test_ports.py        # 68 项
 
-# MCP 服务器集成测试：用 MCP SDK 内存流跑真实 MCP 会话，ComfyUI 换成假的
-python tests/test_mcp_server.py   # 84 项（脚本模式）
-# 也可用 pytest（8 个 async 用例）
-pytest tests/test_mcp_server.py
+# UI->API 转换：点路径动态输入、widget 提升、bypass/mute/Reroute、幂等性
+python tests/test_convert.py      # 45 项
+
+# MCP 服务器集成测试：用 MCP SDK 内存流跑真实 MCP 会话
+python tests/test_mcp_server.py   # 99 项
+
+# 工作流解析：工具名 / 文件名双向认、报错里两个名字都写出来
+python tests/test_routes.py       # 15 项（需要 aiohttp，本地没装会自动跳过）
 ```
 
-环境：Python ≥ 3.10，服务器侧需 `mcp>=1.2` + `httpx`（已适配 MCP SDK 1.x 与 2.x 的破坏性变更）。
+环境：Python ≥ 3.10，MCP 服务器侧需 `mcp>=1.2` + `httpx`
+（已适配 MCP SDK 1.x 的装饰器风格与 2.x 的 `on_list_tools/on_call_tool` 风格）。
+
+> `tests/_bootstrap.py` 会为「仓库根目录就是节点包」的布局造一个包上下文，
+> 这样测试里能直接 `from comfyui_mcp_bridge.ports import ...`，
+> 不用把生产代码的相对导入改成绝对导入。
 
 ---
 

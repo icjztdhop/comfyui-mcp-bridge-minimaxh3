@@ -1,20 +1,21 @@
 # 部署指南：comfyui-mcp-bridge
 
-一份从零到可用的完整部署清单。把 ComfyUI 变成「一张工作流 = 一个 MCP 工具」，
-让任意支持 MCP 的 AI 客户端（WorkBuddy / Claude Desktop / Cursor / Cline / Continue …）直接驱动它生成内容。
+从零到可用的部署清单。目标：把 ComfyUI 变成「一张工作流 = 一个 MCP 工具」，
+让任意支持 MCP 的 AI 客户端（WorkBuddy / Claude Desktop / Cursor / Cline / Continue …）
+直接驱动它生成内容。
 
 ---
 
-## 0. 你需要准备的东西
+## 0. 需要什么
 
 | 东西 | 说明 |
 |------|------|
-| `bridge.tar.gz` | 插件安装包（含 `comfyui_mcp_bridge/` 代码 + `examples/` 工作流 + 文档） |
-| 一台跑起来的 **ComfyUI** | 本例地址 `http://103.71.69.203:8188`（Linux，portable python） |
-| 一台跑 **AI 客户端**的机器 | 可以和 ComfyUI 同机，也可以不同机（MCP 服务器只依赖 `mcp`+`httpx`） |
-| 远程 shell 权限 | JupyterLab 终端 / SSH，用于把文件放进 `custom_nodes` 并重启 ComfyUI |
+| 一台跑起来的 **ComfyUI** | 带 GPU 的 Linux/Windows 都行，本例 `http://<host>:8188` |
+| 一张带 `MCPWorkflowInput` 的工作流 | 仓库自带 `mcp_workflows/MiniMax_H3_mcp.json` 可直接用 |
+| 一台跑 **AI 客户端** 的机器 | 可以和 ComfyUI 同机，也可以不同机（MCP 服务器只依赖 `mcp` + `httpx`） |
+| 远程 shell 权限 | SSH / JupyterLab 终端，用于把插件放进 `custom_nodes/` 并重启 |
 
-> 本插件 ComfyUI 侧**零额外 pip 依赖**（只用 ComfyUI 自带的 aiohttp）。
+> 插件在 ComfyUI 侧**零额外 pip 依赖**（只用 ComfyUI 自带的 aiohttp）。
 
 ---
 
@@ -25,7 +26,7 @@ AI 客户端  ──MCP(stdio)──▶  mcp_server.py（独立进程）
                                 │ HTTP
                                 ▼
                           ComfyUI :8188
-                            ├─ custom_nodes/comfyui_mcp_bridge   ← 控制面 /mcp/* + 6 个节点
+                            ├─ custom_nodes/comfyui-mcp-bridge  ← 控制面 /mcp/* + 6 个节点
                             └─ POST /prompt · GET /history · GET /view（官方接口）
 ```
 
@@ -33,120 +34,105 @@ AI 客户端  ──MCP(stdio)──▶  mcp_server.py（独立进程）
 
 ---
 
-## A. 推荐方案：发布到 GitHub + ComfyUI-Manager 安装（Git 安装）
+## 2. 装 ComfyUI 侧（插件）
 
-> 本仓库的**根目录本身就是 ComfyUI 节点包**（含 `__init__.py`），所以 ComfyUI-Manager 用
-> 「Git URL 安装」克隆后，直接落在 `custom_nodes/<repo-name>/`，无需再手动复制 `comfyui_mcp_bridge/` 子目录。
-
-### A.1 推送到 GitHub（本地仓库已就绪）
-
-仓库已 `git init` 并提交（分支 `main`，20 个文件）。你只需加 remote 并推送：
+本仓库**根目录本身就是 ComfyUI 节点包**（含 `__init__.py`），所以直接克隆到
+`custom_nodes/` 即可，不需要再复制任何子目录。
 
 ```bash
-cd <本仓库目录>
-git remote add origin https://github.com/<你的用户名>/<仓库名>.git
-git push -u origin main
+cd <ComfyUI>/custom_nodes
+git clone --depth 1 https://github.com/icjztdhop/comfyui-mcp-bridge-minimaxh3.git comfyui-mcp-bridge
 ```
 
-- 在 GitHub 新建**空仓库**（不要勾选 README / LICENSE / .gitignore），保持空仓库直接 push。
-- 本地分支已命名为 `main`，与 GitHub 默认分支一致，避免 clone 到空 `main` 的坑。
+也可以用 ComfyUI-Manager → **Install via Git URL**，粘贴同一个仓库地址。
 
-### A.2 在 ComfyUI 里 Git 安装
+重启 ComfyUI，日志应出现：
 
-1. 打开 ComfyUI → 顶部 **Manager** → **Install via Git URL**（或在 Custom Nodes 列表搜索）。
-2. 粘贴仓库 URL：`https://github.com/<你的用户名>/<仓库名>.git`
-3. 点安装，等待完成后按提示 **Restart** ComfyUI。
-4. 启动日志应出现 `[MCP Bridge] 已注册 6 个节点`；浏览器访问 `http://<comfy>:/8188/mcp/ping` 返回 `ok`。
+```
+[MCP Bridge] 控制面路由已挂载于 /mcp/*
+[MCP Bridge] 已注册 6 个节点: MCPBooleanInput, MCPFloatInput, MCPImageInput, MCPIntInput, MCPTextInput, MCPWorkflowInput
+```
 
-> 节点侧零额外 pip 依赖，Manager 的 `pip install -r requirements.txt` 只会读到注释，不会失败。
+验证：
 
-### A.3 配置 MCP 客户端
-
-见「3. 本地 MCP 服务器部署」与 `examples/clients/`，把 `mcp_server.py` 路径与 `COMFY_URL` 填好即可。
-
----
-
-## 2. 远程 ComfyUI 安装（插件侧）
-
-> 所有脚本在 `examples/deploy/` 下，可直接下载到远程执行。脚本里路径变量已按本例
-> （`/root/comfy_portable/ComfyUI/custom_nodes` + `/root/bridge.tar.gz`）填好，按需改。
-
-### 步骤 2.1 上传安装包
-把 `bridge.tar.gz` 传到远程（JupyterLab 左上角 **Upload**，或 `scp`）。放到 `$TARBALL` 指向的路径。
-
-### 步骤 2.2 安装插件  →  `examples/deploy/01_install_plugin.sh`
-解压 `comfyui_mcp_bridge/` 到 `custom_nodes/`，并把示例工作流放进两个扫描目录（兼容）。
-
-### 步骤 2.3 重启 ComfyUI  →  `examples/deploy/02_restart_comfy.sh`
-**不要重跑 `/root/main.py`**（那是 HOPStudio modelscope 全家桶启动器，会重新克隆仓库）。
-本脚本只 kill ComfyUI 子进程，再用 portal python 手动拉起。
-
-### 步骤 2.4 验证  →  `examples/deploy/03_verify.sh`
-期望：`/mcp/ping` 返回 `ok`、`/mcp/workflows` 列出 `minimax_h3_ref2v`、`/mcp/compile` 返回 200。
-
----
-
-## 3. 本地 MCP 服务器部署（让 AI 能连）
-
-MCP 服务器是**独立进程**，由 AI 客户端以 stdio 拉起，无需手动运行。
-
-### 步骤 3.1 装依赖  →  `examples/deploy/setup_local_mcp.sh`
-在本机建 venv 并 `pip install "mcp>=1.2" httpx`。
-
-### 步骤 3.2 写客户端配置
-把 `examples/clients/<你的客户端>.json` 里的：
-- `command` → 你刚建好的 venv 里的 python（如 `.venv_mcp/Scripts/python.exe`）
-- `args[0]` → `mcp_server.py` 的绝对路径
-- `env.COMFY_URL` → 你的 ComfyUI 地址（跨机就填远程地址）
-
-各客户端配置文件：
-- `examples/clients/claude_desktop_config.json` — Claude Desktop
-- `examples/clients/cursor_mcp.json` — Cursor
-- `examples/clients/cline_mcp_settings.json` — Cline (VS Code)
-- `examples/clients/continue_config.yaml` — Continue (VS Code)
-- `examples/clients/workbuddy_mcp.json` — WorkBuddy（`~/.workbuddy/mcp.json`）
-
-### 步骤 3.3 启用（WorkBuddy 专属）
-WorkBuddy 写入 `mcp.json` 后**不会自动激活**，需到**连接器管理页（右上角）**找到该 server 点
-「信任 / 启用」。启用后，对话里让模型调用 `minimax_h3_ref2v` 即可。
-
-> 其它客户端（Claude/Cursor 等）重启客户端即生效；这是标准 MCP，任何兼容客户端都能接。
-
----
-
-## 4. 如何使用（端到端）
-
-**A. 不接 AI，curl 直测（验证部署）：**
 ```bash
 curl http://127.0.0.1:8188/mcp/ping
-curl http://127.0.0.1:8188/mcp/workflows
-curl -X POST http://127.0.0.1:8188/mcp/compile -H 'content-type: application/json' \
-  -d '{"workflow":"MiniMax_H3_mcp","inputs":{"prompt":"测试","ref_image_0":"a.png","ref_image_1":"b.png"}}'
+# {"ok": true, "pong": true, "version": "1.0.0"}
 ```
 
-**B. 接上 AI，自然语言驱动：**
-> 用 minimax 做一个 5 秒的视频，参考图用 `C:/x/a.png` 和 `C:/x/b.png`，提示词是 "a cat dancing"
-
-模型会自动调用 `minimax_h3_ref2v(prompt=..., ref_image_0=..., ref_image_1=..., duration=5.0)`。
-服务器自动：编译 → 入队 ComfyUI → 等结果 → 下载产物 → **内联回给模型看**。
-
-**C. ComfyUI 在别的机器（你的现状）：** 本机只跑 `mcp_server.py`，`COMFY_URL` 填远程地址即可。
+> 如果你用便携包（如 ModelScope 上的 `comfy_portable_cuda13.zip`），
+> 启动命令需要带上 `LD_LIBRARY_PATH=<便携包>/python/lib`；重启时只 kill ComfyUI 进程，
+> 别去重跑外层启动器（有些全家桶启动器会重新拉一遍仓库）。
 
 ---
 
-## 5. 其他 AI 如何连接（通用字段）
+## 3. 装 MCP 服务器侧（AI 客户端那台）
 
-任何支持 MCP 的客户端，配置三元组都一样：
+MCP 服务器是**独立进程**，由 AI 客户端以 stdio 拉起，不需要手动常驻。
+
+```bash
+python -m venv .venv
+.venv/Scripts/activate            # Windows
+# source .venv/bin/activate       # Linux/macOS
+pip install "mcp>=1.2" httpx
+```
+
+然后写客户端配置（三元组就够）：
 
 | 字段 | 值 |
 |------|-----|
-| `command` | python（装了 mcp+httpx 的解释器） |
+| `command` | 上面 venv 里的 python |
 | `args` | `["/绝对路径/comfyui-mcp-bridge/mcp_server.py"]` |
-| `env.COMFY_URL` | ComfyUI 地址 |
-| `env.COMFY_MCP_INLINE_IMAGES` | `1`（让模型看到生成结果，推荐） |
-| `env.COMFY_MCP_UPLOAD_LOCAL` | `auto` |
+| `env.COMFY_URL` | ComfyUI 地址，跨机就填远程地址 |
+| `env.COMFY_MCP_INLINE_IMAGES` | `1`（让模型看到图片结果） |
+| `env.COMFY_MCP_UPLOAD_LOCAL` | `auto`（跨机时自动把本机图片传过去） |
 
-更多客户端细节见 `README.md` 的「其他 AI 如何连接」章，以及 `examples/clients/`。
+各客户端示例见 `examples/clients/`：
+
+- `claude_desktop_config.json` — Claude Desktop
+- `cursor_mcp.json` — Cursor
+- `cline_mcp_settings.json` — Cline (VS Code)
+- `continue_config.yaml` — Continue (VS Code)
+- `workbuddy_mcp.json` — WorkBuddy（`~/.workbuddy/mcp.json`）
+
+> **WorkBuddy 专属**：写进 `mcp.json` 后不会自动激活，需要到**连接器管理页（右上角）**
+> 找到该 server 点「信任 / 启用」。
+
+---
+
+## 4. 权重与磁盘（MiniMax-H3 为例）
+
+插件本身很轻，**重的是模型权重**。示例工作流（`minimax_h3_ref2v`）需要 5 个文件、
+约 42GB；权重来源、批量下载命令、以及 `int8_convrot` 对 cu130 的要求，
+见 README 的「在一台干净的 GPU 机器上跑通（实测记录）」一节。
+
+---
+
+## 5. 验证（不接 AI，先 curl）
+
+```bash
+# 1) 控制面
+curl http://127.0.0.1:8188/mcp/ping
+
+# 2) 工作流（工具）列表
+curl http://127.0.0.1:8188/mcp/workflows
+
+# 3) 只编译，不生成 —— 验证参数注入
+curl -X POST http://127.0.0.1:8188/mcp/compile -H 'content-type: application/json' -d '{
+  "workflow": "MiniMax_H3_mcp",
+  "inputs": {"prompt": "测试", "ref_image_0": "a.png", "ref_image_1": "b.png", "duration": 5}
+}'
+
+# 4) 一把梭：编译 + 入队 + 等结果
+curl -X POST http://127.0.0.1:8188/mcp/run -H 'content-type: application/json' -d '{
+  "workflow": "MiniMax_H3_mcp",
+  "inputs": {"prompt": "测试", "ref_image_0": "a.png", "ref_image_1": "b.png"},
+  "wait": true
+}'
+```
+
+- 第 3 步成功说明「桥接」这一半是好的（工作流发现、端口扫描、UI→API 转换、参数注入）。
+- 第 4 步失败往往只有两类原因：**权重缺文件**（报错里带文件名和节点 id）或**显存不足**。
 
 ---
 
@@ -154,10 +140,12 @@ curl -X POST http://127.0.0.1:8188/mcp/compile -H 'content-type: application/jso
 
 1. ComfyUI 里拖入 **`MCP 工作流入口 (Workflow)`** 节点，填 `tool_name` / `description` / `output_kind`。
 2. 每个要暴露的参数拖一个 `MCP*Input` 节点（图片/文本/整数/浮点/布尔），`name` 即工具参数名。
-3. 把 `name` 连到下游节点的 widget。
-4. 保存工作流到 `user/default/workflows/` 或插件 `mcp_workflows/`，`comfy_refresh_tools` 后即出现新工具。
+3. 把端口连到下游节点（或把 widget 提升后连上）。
+4. 保存到 `user/default/workflows/`（或插件自带的 `mcp_workflows/`），
+   然后让 AI 调 `comfy_refresh_tools`，新工具就出现了。
 
-**必填端口语义：** 勾了 `required_port` 的端口只认当次传入的值，绝不沿用节点残留旧值。
+**必填端口**：勾了 `required_port` 的端口只认当次传入的值，绝不沿用节点残留旧值。
+**可选图片端口**：不传值就把那条参考支路从图里摘掉（不是塞一张空白图）。
 
 ---
 
@@ -165,42 +153,34 @@ curl -X POST http://127.0.0.1:8188/mcp/compile -H 'content-type: application/jso
 
 | 现象 | 处理 |
 |------|------|
-| `/mcp/ping` 连不上 | ComfyUI 没起 / 端口错；先确认 ComfyUI 在跑 |
-| `/mcp/workflows` 为空 | 工作流没放进扫描目录；看 `03_verify.sh`，确认 `mcp_workflows/` 有 json |
+| `/mcp/ping` 连不上 | ComfyUI 没起 / 端口错；先确认能打开 `http://host:8188` |
+| 连上但立刻断开、`Empty reply from server` | **本机代理劫持了非标准端口**。服务端默认 `COMFY_HTTP_TRUST_ENV=0`；确实要走代理就设 `COMFY_PROXY` |
+| `/mcp/workflows` 为空 | 工作流没进扫描目录；确认 `custom_nodes/comfyui-mcp-bridge/mcp_workflows/` 有 json，且插件加载日志正常 |
 | 客户端看不到工具 | WorkBuddy 没点「信任/启用」；其它客户端没重启 |
-| 节点报 `无法解析图片来源` | 图片端口传了不存在的文件名；可选端口别留默认文件名，见 README「必填端口语义」 |
-| 代理告警 `Cannot connect to 103.71.69.203:17890` | 仅影响 ComfyUI-Manager 在线更新，不影响桥接，可忽略 |
+| 报 `value_not_in_list ... not in []` | 权重没下 / 名字对不上，按报错里的文件名补齐 |
+| 报「找不到工作流 'xxx'」 | `tools/list` 里显示的是**工具名**，磁盘上是**文件名**，两者通常不同。现在两个都认；还不行就按报错里列出的「文件名（工具名 …）」原样拷一个 |
+| 报「无法解析图片来源」 | 必填图片端口传了不存在的文件名；可选端口别依赖节点上留的 fallback |
+| 长时间没反应 | 看 stderr 日志；客户端支持进度通知的话会显示「已等待 N 秒 / 上限 M 秒 · 正在执行」 |
+| 超时返回 `⏳ … prompt_id=xxx` | 正常现象，用 `comfy_wait` 接着等，**别重新提交** |
+| 视频出来了但没有首帧预览 | 本机 `ffmpeg` 跑不起来。Windows 上 WinGet/Store 版会在 `Links\ffmpeg.EXE` 放 0 字节 app-alias，`ffmpeg -version` 在 cmd 里能跑、被 `subprocess` 直接调用却报 `WinError 193`。装个真 ffmpeg 或把 `...\WinGet\Packages\...\bin` 加进 PATH |
 
 ---
 
-## 8. 文件清单（本仓库 = Git 安装源）
+## 8. 仓库结构
 
 ```
-comfyui-mcp-bridge/                # 仓库根目录 = ComfyUI 节点包
-├── DEPLOY.md                      # 本文件
-├── README.md                      # 架构 / 配置 / 使用 / 其他 AI 连接
-├── PROTOCOL.md                    # 协议细节（节点契约、参数注入、转换规则）
-├── pyproject.toml                 # setuptools，含 comfyui-mcp-server 入口
-├── requirements.txt               # 仅注释：节点侧无额外 pip 依赖
-├── .env.example
-├── .gitignore
+comfyui-mcp-bridge/                # 仓库根 = ComfyUI 节点包
 ├── __init__.py                    # 节点入口 + /mcp/* 路由注册
 ├── nodes.py                       # 6 个 MCP*Input 节点
-├── routes.py                      # 控制面 /mcp/*（已修复 plugin_dir 扫描路径）
-├── ports.py                       # 端口扫描 + 参数注入
-├── graph_convert.py               # UI→API 转换
-├── media.py                       # 图片解析
-├── mcp_server.py                  # MCP stdio 服务器（独立进程）
+├── routes.py                      # 控制面 /mcp/*（发现、编译、上传、运行）
+├── ports.py                       # 端口扫描 + 参数注入 + 可选支路摘除
+├── graph_convert.py               # UI→API 转换（点路径输入 / bypass / mute）
+├── media.py                       # 图片来源解析（URL / data URI / 路径 / base64）
+├── mcp_server.py                  # MCP stdio 服务器（独立进程，只依赖 mcp+httpx）
 ├── mcp_workflows/
 │   └── MiniMax_H3_mcp.json        # 示例工作流（已包装成 MCP tool）
-└── examples/
-    └── clients/                   # 各 AI 客户端 MCP 配置
-        ├── claude_desktop_config.json
-        ├── cursor_mcp.json
-        ├── cline_mcp_settings.json
-        ├── continue_config.yaml
-        └── workbuddy_mcp.json
+├── tests/                         # 68 + 45 + 96 项，无需 GPU
+├── examples/clients/              # 各 AI 客户端 MCP 配置
+├── PROTOCOL.md                    # 协议细节
+└── DEPLOY.md                      # 本文件
 ```
-
-> 远程手动安装用的 `examples/deploy/*.sh` 与 `bridge.tar.gz` 在「发布用 tarball」里单独打包，
-> 不在本 Git 仓库中——Git 安装（A 章）无需它们。
