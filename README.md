@@ -48,6 +48,13 @@ minimax_h3_ref2v(prompt: str, ref_image_0: str, duration: float = 10.0, ...)
 
 MCP 服务器**不碰 ComfyUI 内部实现**，编译之后全走官方接口，所以跨 ComfyUI 版本稳定。
 
+**插件是必需的，不是可选的。** 工作流发现、端口扫描、参数注入、UI→API 转换、
+图片上传全部在插件里；MCP 服务器只是个瘦客户端，它自己只调
+`/mcp/workflows|compile|upload` 和官方的 `/history|view|queue|interrupt`。
+所以没装插件时 `/mcp/ping` 是 404，工具列表基本空，**只能取旧结果、看队列、中断，
+生成一定不行**。反过来说，MCP 服务器装在另一台机器上完全没问题——
+它不需要 ComfyUI、不需要 GPU、不需要装插件。
+
 ---
 
 ## 安装
@@ -80,14 +87,18 @@ curl http://127.0.0.1:8188/mcp/ping
 
 ### 2. MCP 服务器侧（独立进程）
 
-跑在与 AI 客户端同一台机器上，**可以和 ComfyUI 不在同一台**。
+跑在与 AI 客户端同一台机器上，**可以和 ComfyUI 不在同一台**，也**不需要装插件**。
+它只依赖 `mcp` + `httpx`。
 
 ```bash
-# 用 venv（推荐）
-python -m venv .venv && .venv\Scripts\activate      # Windows
-pip install "mcp>=1.2" httpx
+# ① 一行式，不管 Python 环境（最终用户最省事）
+uv tool run --from git+https://github.com/icjztdhop/comfyui-mcp-bridge-minimaxh3 \
+  comfyui-mcp-server
 
-# 或者直接从仓库运行（无需安装）
+# ② pip 安装，得到一个 comfyui-mcp-server 命令（内网/固定版本）
+pip install "comfyui-mcp-bridge @ git+https://github.com/icjztdhop/comfyui-mcp-bridge-minimaxh3"
+
+# ③ 开发：直接从仓库跑
 pip install "mcp>=1.2" httpx
 python mcp_server.py
 ```
@@ -109,6 +120,14 @@ python mcp_server.py
   }
 }
 ```
+
+用上面 ①② 装的话，`command` / `args` 换成对应那条命令即可
+（`"command": "uv", "args": ["tool","run","--from","git+https://…","comfyui-mcp-server"]`，
+或者 `"command": "C:/path/to/Scripts/comfyui-mcp-server.exe", "args": []`）。
+
+> **要发给别人？** 两半必须分开装：插件 `git clone` 进 `custom_nodes/`，
+> MCP 服务器 `uv tool run` / `pip install`。只装一半的话工具列表基本是空的——
+> 详见 [`DEPLOY.md`](DEPLOY.md) §3.5。
 
 ---
 

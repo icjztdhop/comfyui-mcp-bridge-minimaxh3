@@ -11,11 +11,21 @@ requires-python = ">=3.10"
 license = { text = "MIT" }
 keywords = ["comfyui", "mcp", "model-context-protocol", "ai", "image-generation"]
 dependencies = [
-    # 控制面（跑在 ComfyUI 进程内）依赖 ComfyUI 自带的 aiohttp；此处方不重复声明。
+    # 这个 wheel 只装 MCP 服务器那一侧（mcp_server.py 一个模块 + 一个命令行入口），
+    # 它跑在 AI 客户端所在机器上，不依赖 ComfyUI。控制面插件是用 git clone 装进
+    # ComfyUI/custom_nodes/ 的，不走 pip，所以这里只声明 MCP 侧真正需要的东西。
+    # 注意：这两项必须写在这里而不是 optional-dependencies —— 否则 `pip install`
+    # 装完会得到一个一运行就 ImportError 的 comfyui-mcp-server 命令。
+    "mcp>=1.2",
+    "httpx>=0.27",
 ]
 
+[project.urls]
+Homepage = "https://github.com/icjztdhop/comfyui-mcp-bridge-minimaxh3"
+Issues = "https://github.com/icjztdhop/comfyui-mcp-bridge-minimaxh3/issues"
+
 [project.optional-dependencies]
-# MCP 那一侧（独立进程，可装在与 ComfyUI 不同的机器上）
+# 只想装依赖、不想装包时用：pip install "comfyui-mcp-bridge[mcp]"
 mcp = ["mcp>=1.2", "httpx>=0.27"]
 # 开发 / 测试
 dev = ["mcp>=1.2", "httpx>=0.27", "pytest>=8", "pytest-asyncio>=0.23"]
@@ -25,9 +35,6 @@ comfyui-mcp-server = "mcp_server:main"
 
 [tool.setuptools]
 py-modules = ["mcp_server"]
-
-[tool.setuptools.packages.find]
-include = ["comfyui_mcp_bridge*"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

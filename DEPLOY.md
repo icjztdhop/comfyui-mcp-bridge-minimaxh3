@@ -69,25 +69,67 @@ curl http://127.0.0.1:8188/mcp/ping
 ## 3. 装 MCP 服务器侧（AI 客户端那台）
 
 MCP 服务器是**独立进程**，由 AI 客户端以 stdio 拉起，不需要手动常驻。
+它只依赖 `mcp` + `httpx`，**不需要 ComfyUI、不需要 GPU、不需要装本仓库的插件**。
+
+三种装法，按「省事 → 可控」排：
+
+### 3.1 一行式（最终用户首选，不用管 Python 环境）
+
+```bash
+uv tool run --from git+https://github.com/icjztdhop/comfyui-mcp-bridge-minimaxh3 \
+  comfyui-mcp-server
+```
+
+`uv` 会自动拉源码、建隔离环境、跑命令（`uvx` 是它的简写）。客户端配置里
+`command` 写 `uv`、`args` 写 `["tool","run","--from","git+https://…","comfyui-mcp-server"]`
+就行——第一次启动会慢几秒（下载依赖），之后走缓存。
+
+### 3.2 pip 安装（内网 / 想固定版本）
 
 ```bash
 python -m venv .venv
 .venv/Scripts/activate            # Windows
 # source .venv/bin/activate       # Linux/macOS
-pip install "mcp>=1.2" httpx
+pip install "comfyui-mcp-bridge @ git+https://github.com/icjztdhop/comfyui-mcp-bridge-minimaxh3"
+# 或离线：pip install comfyui_mcp_bridge-1.0.0-py3-none-any.whl
 ```
 
-然后写客户端配置（三元组就够）：
+装完会得到一个 `comfyui-mcp-server` 命令（Windows 是 `Scripts\comfyui-mcp-server.exe`）。
+这个 wheel **只含 `mcp_server.py` 一个模块 + 一个入口**，`mcp`/`httpx` 是硬依赖会自动装上。
+
+> 版本对齐：插件和 MCP 服务器是同一个仓库的同一个版本号。升级时两边一起升，
+> `GET /mcp/ping` 返回的 `version` 就是插件侧版本，对不上会体现在新工具/新参数缺失上。
+
+### 3.3 直接跑仓库里的脚本（开发/调试用）
+
+```bash
+pip install "mcp>=1.2" httpx
+python /绝对路径/comfyui-mcp-bridge/mcp_server.py
+```
+
+### 3.4 客户端配置
 
 | 字段 | 值 |
 |------|-----|
-| `command` | 上面 venv 里的 python |
-| `args` | `["/绝对路径/comfyui-mcp-bridge/mcp_server.py"]` |
-| `env.COMFY_URL` | ComfyUI 地址，跨机就填远程地址 |
+| `command` | 见下（按上面三种装法选一个） |
+| `args` | 见下 |
+| `env.COMFY_URL` | ComfyUI 地址，跨机就填远程地址（**必填**） |
 | `env.COMFY_MCP_INLINE_IMAGES` | `1`（让模型看到图片结果） |
 | `env.COMFY_MCP_UPLOAD_LOCAL` | `auto`（跨机时自动把本机图片传过去） |
 
-各客户端示例见 `examples/clients/`：
+```jsonc
+// 3.1 uvx 一行式
+{ "command": "uv",
+  "args": ["tool","run","--from","git+https://github.com/icjztdhop/comfyui-mcp-bridge-minimaxh3","comfyui-mcp-server"] }
+
+// 3.2 pip 安装后（Windows 注意用 .exe 全路径）
+{ "command": "C:/path/to/.venv/Scripts/comfyui-mcp-server.exe", "args": [] }
+
+// 3.3 直接跑脚本
+{ "command": "C:/path/to/.venv/Scripts/python.exe", "args": ["C:/path/to/comfyui-mcp-bridge/mcp_server.py"] }
+```
+
+各客户端完整示例见 `examples/clients/`：
 
 - `claude_desktop_config.json` — Claude Desktop
 - `cursor_mcp.json` — Cursor
@@ -97,6 +139,48 @@ pip install "mcp>=1.2" httpx
 
 > **WorkBuddy 专属**：写进 `mcp.json` 后不会自动激活，需要到**连接器管理页（右上角）**
 > 找到该 server 点「信任 / 启用」。
+
+---
+
+## 3.5 分发给别人：两半分开给
+
+这个项目的安装形态是**两半**，分发时必须分开说清楚，否则对方一定装错：
+
+| | 装在哪 | 怎么给 | 能不能用 pip |
+|---|---|---|---|
+| **控制面插件**（`/mcp/*` 路由 + 6 个节点） | ComfyUI 那台机器的 `custom_nodes/` | git clone / ComfyUI-Manager Git URL / zip 解压 | 见下方警告 |
+| **MCP 服务器**（`mcp_server.py`） | AI 客户端那台机器 | `uv tool run` / `pip install` / wheel | 就是给 pip 用的 |
+
+**插件分发**（对方只要有 ComfyUI）：
+
+```bash
+cd ComfyUI/custom_nodes
+git clone https://github.com/icjztdhop/comfyui-mcp-bridge-minimaxh3
+# 重启 ComfyUI，日志应出现：
+#   [MCP Bridge] 控制面路由已挂载于 /mcp/*
+#   [MCP Bridge] 已注册 6 个节点: ...
+```
+
+或者在 ComfyUI-Manager 里「Install via Git URL」填同一个地址（已在 `DEPLOY.md` A 章验证）。
+离线就打包 `custom_nodes/comfyui-mcp-bridge/` 整个目录发过去，解压即可——**没有 pip 依赖**。
+
+> ⚠️ **不要** `pip install` 这个仓库来「装节点」。仓库根的 `__init__.py` 只在
+> 被 ComfyUI 当作节点包加载时才生效；pip 装出来的只有 `mcp_server.py`，
+> 控制面根本不会出现（`/mcp/ping` 依旧 404）。
+
+**常见误区：只装一半。** 只装 MCP 服务器、不装插件 → 工具列表基本是空的，
+`comfy_upload_image` / `comfy_run_workflow` 全部报错，因为
+`/mcp/workflows`、`/mcp/compile`、`/mcp/upload` 都在插件里。
+只有 `/history`、`/view`、`/queue`、`/interrupt` 是 ComfyUI 官方接口，
+所以「取旧结果 / 看队列 / 中断」能凑合，**生成一定不行**。
+
+**发给不熟的人，给这段就够**：
+
+```
+1) 你的 ComfyUI：git clone <repo> 到 custom_nodes/，重启
+2) 你的 AI 客户端：装 uv，然后 command=uv、args=["tool","run","--from","git+<repo>","comfyui-mcp-server"]、env 里 COMFY_URL=<ComfyUI 地址>
+3) 重启客户端，能看到 minimax_h3_ref2v 工具就通了
+```
 
 ---
 
