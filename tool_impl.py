@@ -364,7 +364,7 @@ async def run_graph(args: Dict[str, Any]) -> ToolResult:
 
     started = time.time()
     try:
-        pid, number = routes._enqueue(graph, client_id)
+        pid, number = await routes._enqueue(graph, client_id)
     except Exception as exc:  # noqa: BLE001
         return ToolResult(f"入队失败：{exc}", is_error=True)
 
@@ -419,7 +419,7 @@ async def run_workflow(args: Dict[str, Any]) -> ToolResult:
     client_id = f"mcp-http-{uuid.uuid4().hex[:12]}"
     started = time.time()
     try:
-        pid, number = routes._enqueue(prompt, client_id)
+        pid, number = await routes._enqueue(prompt, client_id)
     except Exception as exc:  # noqa: BLE001
         return ToolResult(f"入队失败：{exc}", is_error=True)
 

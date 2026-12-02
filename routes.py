@@ -599,7 +599,7 @@ def register(routes: web.RouteTableDef) -> None:
 
         client_id = body.get("client_id") or f"mcp-{uuid.uuid4().hex[:12]}"
         try:
-            prompt_id, number = _enqueue(prompt, client_id)
+            prompt_id, number = await _enqueue(prompt, client_id)
         except Exception as exc:  # noqa: BLE001
             return _err(
                 f"入队失败: {exc}。可改用 /mcp/compile 拿到 prompt 后自己 POST /prompt。",
@@ -645,10 +645,17 @@ def register(routes: web.RouteTableDef) -> None:
 # -------------------------------------------------------------------- exec glue
 
 
-def _enqueue(prompt: Dict[str, Any], client_id: str) -> Tuple[str, int]:
+async def _enqueue(prompt: Dict[str, Any], client_id: str) -> Tuple[str, int]:
     """走 ComfyUI 内部把 prompt 排进队列。
 
-    ``validate_prompt`` 的签名在不同版本里变过（1~3 个参数），这里用 introspect 适配。
+    ``validate_prompt`` 在各版本间变过三次，这里按**参数名**而不是个数去适配：
+
+    * 老版：``validate_prompt(prompt)``，同步
+    * 中间：``validate_prompt(prompt_id, prompt)``，同步
+    * 新版：``async validate_prompt(prompt_id, prompt, partial_execution_list)``
+
+    按位置猜一定会漏掉第三种——真机上就是先报了
+    ``missing 1 required positional argument: 'partial_execution_list'``。
     """
     import execution  # type: ignore
     from server import PromptServer  # type: ignore
@@ -657,15 +664,25 @@ def _enqueue(prompt: Dict[str, Any], client_id: str) -> Tuple[str, int]:
     prompt_id = str(uuid.uuid4())
 
     validate = execution.validate_prompt
-    params = list(inspect.signature(validate).parameters)
-    if len(params) >= 2 and params[0] in ("prompt_id", "id"):
-        outcome = validate(prompt_id, prompt)
-    else:
-        outcome = validate(prompt)
-    if inspect.isawaitable(outcome):  # 新版本可能是 async
-        raise RuntimeError(
-            "validate_prompt 是协程，请改用 /mcp/compile + 官方 POST /prompt"
-        )
+    signature = inspect.signature(validate)
+    args: List[Any] = []
+    for name, param in signature.parameters.items():
+        if name in ("prompt_id", "id"):
+            args.append(prompt_id)
+        elif name == "prompt":
+            args.append(prompt)
+        elif name == "partial_execution_list":
+            args.append([])
+        elif param.default is inspect.Parameter.empty:
+            # 不认识的必填参数：给 None，让 ComfyUI 自己的报错说话
+            args.append(None)
+        else:
+            # 后面的都有默认值，不必再传
+            break
+
+    outcome = validate(*args)
+    if inspect.isawaitable(outcome):
+        outcome = await outcome
 
     valid, error, outputs, node_errors = (
         outcome if isinstance(outcome, (list, tuple)) else (outcome, None, [], [])

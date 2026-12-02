@@ -304,6 +304,63 @@ async def main():
         saver = info.get("SaveImage") or {}
         check("输出节点标 true", saver.get("output_node") is True, saver.get("output_node"))
         check("input 仍然保留", "input" in loader and "input_order" in loader)
+
+        # ------------------------------------------- [11] 入队要兼容三种 validate_prompt
+        #
+        # 真机上这条连撞两次：先是没有 get_running_queue，后是
+        # "missing 1 required positional argument: 'partial_execution_list'"。
+        # validate_prompt 在各版本间是 (prompt) / (prompt_id, prompt) /
+        # async (prompt_id, prompt, partial_execution_list) 三种。
+        # 按位置猜一定漏，所以按**参数名**适配——这里把三种都跑一遍。
+        print("[11] validate_prompt 三种签名都要能入队")
+        import types as pytypes
+        from types import SimpleNamespace
+
+        from comfyui_mcp_bridge import routes as bridge_routes
+
+        class _FakeQueue:
+            def __init__(self):
+                self.items = []
+
+            def put(self, item):
+                self.items.append(item)
+
+        async def run_case(validate, label):
+            queue = _FakeQueue()
+            instance = SimpleNamespace(number=10, prompt_queue=queue)
+            server_mod = pytypes.ModuleType("server")
+            server_mod.PromptServer = SimpleNamespace(instance=instance)
+            exec_mod = pytypes.ModuleType("execution")
+            exec_mod.validate_prompt = validate
+            saved = {k: sys.modules.get(k) for k in ("server", "execution")}
+            sys.modules["server"] = server_mod
+            sys.modules["execution"] = exec_mod
+            try:
+                pid, num = await bridge_routes._enqueue(
+                    {"1": {"class_type": "X", "inputs": {}}}, "cid"
+                )
+            finally:
+                for key, value in saved.items():
+                    if value is None:
+                        sys.modules.pop(key, None)
+                    else:
+                        sys.modules[key] = value
+            check(label, bool(pid) and num == 10 and len(queue.items) == 1,
+                  (pid, num, len(queue.items)))
+
+        def v_old(prompt):
+            return (True, None, [], {})
+
+        def v_mid(prompt_id, prompt):
+            return (True, None, [], {})
+
+        async def v_new(prompt_id, prompt, partial_execution_list):
+            assert partial_execution_list == [], partial_execution_list
+            return (True, None, [], {})
+
+        await run_case(v_old, "老版 sync(prompt)")
+        await run_case(v_mid, "中间版 sync(prompt_id, prompt)")
+        await run_case(v_new, "新版 async(prompt_id, prompt, partial_execution_list)")
     finally:
         await client.close()
 
