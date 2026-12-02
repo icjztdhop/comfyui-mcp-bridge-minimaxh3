@@ -96,6 +96,23 @@ python tools/e2e_http_mcp.py --url http://<host>:8188
 
 ---
 
+## `没有这个工具：minimax_h3_ref2v`
+
+**症状**：`tools/list` 里明明有 `minimax_h3_ref2v`，`tools/call` 却回
+「没有这个工具」。注意和上一条的区别：上一条是 `comfy_run_workflow` 报 404，
+这一条是**直接调工作流工具就被拒**。
+
+**原因**：插件版本旧。早先 `tools/list` 和 `tools/call` 各扫各的，
+列表里包含工作流工具，分发却只认 17 个内置的 —— 工作流工具永远调不动。
+（这正是 `tools/e2e_http_mcp.py --workflow <名字>` 这一段存在的理由：
+前八段全绿也发现不了它。）
+
+**动作**：升级插件并重启 ComfyUI。新版分发顺序是「先查内置、再查工作流索引」，
+未知工具的错误文案里还会列出当前可用的工作流工具名。
+装好后用 `--workflow` 跑一遍验收确认。
+
+---
+
 ## `Required input is missing a`
 
 **症状**：校验通过了，入队被拒，报某个 autogrow 子字段缺失。

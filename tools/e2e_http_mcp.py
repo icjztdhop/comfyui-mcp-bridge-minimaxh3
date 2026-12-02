@@ -80,7 +80,29 @@ SD_GRAPH = {
 }
 
 
-def main(run_graph: bool) -> None:
+def tiny_png(r: int, g: int, b: int, size: int = 64) -> bytes:
+    """造一张纯色 PNG。纯标准库——验收脚本不该为了一张占位图去依赖 Pillow。"""
+    import struct
+    import zlib
+
+    raw = b"".join(b"\x00" + bytes([r, g, b]) * size for _ in range(size))
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        body = tag + data
+        return (struct.pack(">I", len(data)) + body
+                + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF))
+
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+def call(name: str, args: dict, msg_id: int = 1, timeout: int = 300):
+    _, body = rpc("tools/call", {"name": name, "arguments": args}, msg_id)
+    return body["result"]
+
+
+def main(run_graph: bool, workflow_to_run: str = "", duration: float = 1.0) -> None:
     print("=" * 64)
     print(f"目标 {BASE}")
 
@@ -186,6 +208,55 @@ def main(run_graph: bool) -> None:
                     print(f"       已存到 {path}")
             print(f"       {head.splitlines()[0]}")
 
+    # 第 9 段是 90% 的真实用法：直接调工作流工具（如 minimax_h3_ref2v）。
+    # 这一段抓到过一个致命 bug——tools/list 列出 18 个工具，tools/call 却只认 17 个内置，
+    # 工作流工具永远「没有这个工具」。不真调一次是发现不了的。
+    if not workflow_to_run:
+        print("[9] 工作流工具真跑（加 --workflow 才跑）")
+    elif not run_graph:
+        print("[9] 工作流工具真跑（--no-run，跳过）")
+    else:
+        print(f"[9] 工作流工具真跑（{workflow_to_run} / {duration}s）")
+        uploaded = []
+        for idx, rgb in enumerate([(200, 60, 60), (60, 90, 200)]):
+            uri = "data:image/png;base64," + base64.b64encode(tiny_png(*rgb)).decode()
+            result = call("comfy_upload_image",
+                          {"source": uri, "filename": f"e2e_ref_{idx}.png"}, 20 + idx)
+            text = result["content"][0]["text"]
+            ok = result.get("isError") is not True
+            check(f"上传参考图 {idx}", ok, text[:200])
+            # 返回的是 mcp_inputs/xxx.png，端口要填这个带子目录的完整名字
+            marker = text.split("目录：")[-1].split("\n")[0].strip() if ok else ""
+            uploaded.append(marker)
+
+        if all(uploaded):
+            args = {"prompt": "a paper crane unfolding on a desk, soft light",
+                    "ref_image_0": uploaded[0], "ref_image_1": uploaded[1],
+                    "duration": duration}
+            result = call(workflow_to_run, args, 30)
+            check("工作流工具调得动（不是「没有这个工具」）",
+                  "没有这个工具" not in json.dumps(result, ensure_ascii=False), result)
+            check("跑出结果", result.get("isError") is not True,
+                  json.dumps(result, ensure_ascii=False)[:300])
+            if result.get("isError") is not True:
+                blocks = result["content"]
+                head = blocks[0]["text"]
+                check("回显 prompt_id", "prompt_id" in head, head[:200])
+                kinds = [b["type"] for b in blocks]
+                # 这条工作流出视频：视频不该内联（单端口下塞几十 MB base64 会卡死客户端），
+                # 应该给一个客户端能直接拉的绝对 URL。
+                urls = [b["text"] for b in blocks
+                        if b["type"] == "text" and "http://" in b["text"] and "/view?" in b["text"]]
+                has_inline = "image" in kinds
+                check("产物可取得（内联图 或 /view 绝对 URL）",
+                      has_inline or bool(urls), kinds)
+                check("大产物不内联成 base64", bool(urls) if not has_inline else True, kinds)
+                if urls:
+                    print(f"       {urls[0].splitlines()[0][:160]}")
+                print(f"       {head.splitlines()[0]}")
+        else:
+            check("拿到上传后的文件名", False, uploaded)
+
     print("=" * 64)
     print(f"{STATUS['ok']} 通过, {STATUS['fail']} 失败")
 
@@ -197,8 +268,14 @@ if __name__ == "__main__":
     ap.add_argument("--no-run", action="store_true", help="跳过真跑图，不占 GPU")
     ap.add_argument("--save", default="", metavar="DIR",
                     help="把第 8 段内联回来的图存到 DIR，用于人眼核对")
+    ap.add_argument("--workflow", default="", metavar="TOOL",
+                    help="第 9 段：真跑这个工作流工具（如 minimax_h3_ref2v）。"
+                         "会自己上传两张纯色占位图当参考图，耗时几十秒到几分钟。")
+    ap.add_argument("--duration", type=float, default=1.0,
+                    help="第 9 段的视频时长（秒），默认 1.0，越小越省 GPU")
     args = ap.parse_args()
     SAVE_DIR = args.save
     BASE = args.url.rstrip("/") + "/mcp"
-    main(run_graph=not args.no_run)
+    main(run_graph=not args.no_run, workflow_to_run=args.workflow,
+         duration=args.duration)
     sys.exit(1 if STATUS["fail"] else 0)

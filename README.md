@@ -769,7 +769,7 @@ curl -s -X POST http://127.0.0.1:8188/mcp/compile -H 'content-type: application/
 ## 测试
 
 七组测试都不需要 GPU / 真实 ComfyUI（集成测试里的 ComfyUI 是假的，但协议是真的）：
-合计 509 项。
+合计 515 项。
 
 ```bash
 # 端口扫描 + 参数注入（纯函数）：端口表、必填语义、可选支路摘除、override、类型夹取
@@ -792,7 +792,7 @@ python tests/test_dynamic.py      # 83 项（需要 mcp，缺依赖会自动跳�
 
 # MCP over HTTP 端点：握手/版本协商、通知 202、batch、错误分层、产物内联、
 # 分发器与 schema 对齐、插件内 object_info 输出槽位、validate_prompt 三种签名
-python tests/test_http_mcp.py     # 55 项（需要 aiohttp；用 aiohttp test_utils 起真 HTTP）
+python tests/test_http_mcp.py     # 61 项（需要 aiohttp；用 aiohttp test_utils 起真 HTTP）
 ```
 
 环境：Python ≥ 3.10，MCP 服务器侧需 `mcp>=1.2` + `httpx`
@@ -841,22 +841,33 @@ python tools/e2e_smoke.py run --via escape \
 python tools/e2e_http_mcp.py --url http://<host>:8188
 python tools/e2e_http_mcp.py --url http://<host>:8188 --no-run      # 不占 GPU
 python tools/e2e_http_mcp.py --url http://<host>:8188 --save ./out  # 把内联回来的图存下来看
+
+# 第 9 段：真跑工作流工具（自己造两张占位图上传，别指望手头正好有参考图）
+python tools/e2e_http_mcp.py --url http://<host>:8188 \
+  --workflow minimax_h3_ref2v --duration 1
 ```
 
-八段：`initialize` / `notifications/initialized`（202 无 body）/ `tools/list` /
-三个只读工具 / 坏图必须被拦住 / 协议错与工具错分层 / 工作流工具 / 真跑一张
-SD1.5 256px 1 步并验证内联回来的是合法 PNG。真实输出：
+九段：`initialize` / `notifications/initialized`（202 无 body）/ `tools/list` /
+三个只读工具 / 坏图必须被拦住 / 协议错与工具错分层 / 工作流工具清单 /
+真跑一张 SD1.5 256px 1 步并验证内联回来的是合法 PNG /
+真跑工作流工具并验证视频以绝对 URL 回传。真实输出（L20 实测，含第 9 段）：
 
 ```
-[1] initialize            [OK] HTTP 200 · 协议版本 · 声明 tools · 拿到 session · 有 instructions
-[2] notifications/initialized   [OK] 202 且无 body
-[3] tools/list            [OK] 17 个内置工具    内置 17 + 工作流 1：minimax_h3_ref2v
-[5] 坏图必须在提交前被拦住       [OK] isError=true · 点名不存在的节点
-[6] 协议错与工具错要分清         [OK] 未知方法 -> -32601 · 未知工具 -> result.isError
-[8] 真跑一张图（256px / 1 步）   [OK] 耗时回显 · 参数回显 · 内联是合法 PNG（81596 字节）
+[1] initialize                 [OK] HTTP 200 · 协议版本 · 声明 tools · 拿到 session
+[2] notifications/initialized  [OK] 202 且无 body
+[3] tools/list                 [OK] 17 个内置工具   内置 17 + 工作流 1：minimax_h3_ref2v
+[5] 坏图必须在提交前被拦住        [OK] isError=true · 点名不存在的节点
+[6] 协议错与工具错要分清          [OK] 未知方法 -> -32601 · 未知工具 -> result.isError
+[8] 真跑一张图（256px / 1 步）    [OK] 内联是合法 PNG（82758 字节）· 耗时 4.6 秒
+[9] 工作流工具真跑（1.0s）        [OK] 上传参考图 ×2 · 回显 prompt_id
+                                  [OK] video：http://…/view?filename=MiniMax_H3_00009_.mp4
 ================================================================
-23 通过, 0 失败
+30 通过, 0 失败
 ```
+
+> **第 9 段不是可选的锦上添花。** 它抓出过一个致命 bug：`tools/list` 回 18 个工具，
+> `tools/call` 却只认 17 个内置，工作流工具永远回「没有这个工具」——
+> 而现成工作流正是 90% 的用法。不真调一次，前面八段全绿也发现不了。
 
 ---
 

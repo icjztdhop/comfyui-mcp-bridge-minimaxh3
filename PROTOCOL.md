@@ -479,13 +479,36 @@ JSON-RPC 2.0 over HTTP，方法集也不大，自己实现比架一层 ASGI 适�
 | `notifications/initialized` | 202 空 body，登记会话 |
 | `ping` | 回空 result |
 | `tools/list` | 17 个内置工具 + 每张合格工作流各一个 |
-| `tools/call` | 分发到 `tool_impl.DISPATCH` |
+| `tools/call` | 先查内置分发器，查不到再当工作流工具（转发成 `comfy_run_workflow`） |
 | `resources/list`、`prompts/list` | 回空列表（本服务不提供这两种原语，但客户端会问） |
 | 其它 | `-32601 Method not found` |
 
 版本协商：`PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")`。
 客户端要的版本在列表里就照给；**要的是没见过的版本时降级到最新**，不报错 ——
 MCP 允许这样，报错只会让新客户端直接连不上。
+
+### 9.3.1 工作流工具怎么分发（一个真踩过的坑）
+
+工作流工具（如 `minimax_h3_ref2v`）**不是独立的 handler**，它就是
+`comfy_run_workflow` + 一个固定的 workflow 文件名。所以 `tools/call` 的查找顺序是：
+
+1. 先查 `tool_impl.DISPATCH`（17 个内置）
+2. 查不到 → 查工作流索引（`_workflow_index()`，工具名 → workflow 文件名）
+3. 都没有 → `isError=true`，并在文案里列出当前可用的工作流工具
+
+**列表和分发必须读同一份索引。** 曾经 `tools/list` 单独扫一遍、`tools/call` 只查内置，
+结果就是「列得出来、调不动」——前面八项验收全绿也发现不了，因为没人真调过工作流工具。
+现在两处共用 `_workflow_index()`，`tools/e2e_http_mcp.py --workflow <名字>` 专门验这条。
+
+转发时有两个细节：端口参数要装进 `inputs`（平铺在顶层会被 `run_workflow` 静默丢掉），
+`wait`/`timeout` 不属于端口、不能混进 `inputs`。
+
+工作流工具的 schema 在 HTTP 形态下比 stdio 多两个参数：
+
+| 参数 | 默认 | 为什么要加 |
+|---|---|---|
+| `wait` | `true` | 单端口不推进度，长任务必须能「先拿 prompt_id 再 `comfy_wait` 续等」，否则必撞客户端自己的工具超时 |
+| `timeout` | 900 | 同上，给模型一个显式上限 |
 
 ### 9.4 错误分两层，别混
 
