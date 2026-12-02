@@ -1,9 +1,16 @@
 # 工具手册
 
-18 个内置工具。**按组查，不要通读**——先看「我要干什么」那一组。
+17 个内置工具 + 每张合格工作流各一个（有 `minimax_h3_ref2v` 时共 18 个）。
+**按组查，不要通读**——先看「我要干什么」那一组。
 
 返回形式有两种：JSON 对象，或多行文本（成功/失败摘要）。标了 **JSON** 的可直接解析字段，
 标了 **文本** 的直接给人读。不要假设所有工具都返回 JSON。
+
+> **两种传输，同一份工具表。** 客户端可能连的是 ComfyUI 的 `/mcp`（HTTP 单端口），
+> 也可能连的是本地 `mcp_server.py`（stdio）。工具名、参数、返回形状**完全一致**，
+> 所以本手册不需要分母版。差异只有两处：
+> - `comfy_connection_problem` 只在 stdio 形态存在（HTTP 形态连不上就是个空列表）
+> - 图片内联上限：HTTP 是 1MB，stdio 是 4MB。图片再大就只给 URL
 
 ---
 
@@ -32,10 +39,12 @@
 ### `comfy_refresh_tools`
 重新扫描。**在 ComfyUI 里新存了工作流之后必须调**，否则工具列表还是旧的。无参数。
 
-### `comfy_connection_problem`（条件出现）
+### `comfy_connection_problem`（条件出现，仅 stdio）
 只在**连不上 ComfyUI** 时出现在工具列表最前面。调它拿诊断原因和排查建议。
 
 > 它一出现就说明工作流工具全部没加载。此时不要尝试任何生成。
+> HTTP 形态没有这个工具：那种情况下你连 `tools/list` 都拿不到（详见
+> [`troubleshooting.md`](troubleshooting.md) §「MCP 没接上」）。
 
 ---
 

@@ -16,7 +16,7 @@
 comfyui-mcp-bridge-agent/
 ├── SKILL.md                     ← agent 的入口（约 250 行，读完就能干活）
 ├── references/                  ← 按需查，不要通读
-│   ├── tools.md                 18 个工具：签名 / 返回形状 / 什么时候用
+│   ├── tools.md                 17 个内置工具 + 工作流工具：签名 / 返回形状 / 何时用
 │   ├── api-graph.md             API 图写法、三种动态类型、探针、时长公式
 │   ├── limits.md                实测边界：显存、磁盘、跑得动/跑不动的完整账
 │   └── troubleshooting.md       按报错原文查：症状 → 原因 → 动作
@@ -72,13 +72,17 @@ cp -r comfyui-mcp-bridge-agent ~/.workbuddy/skills/
 
 需要两件事，缺一不可：
 
-1. **ComfyUI 侧装插件** —— 拷进 `custom_nodes/` 重启。控制面 `/mcp/*` 和 7 个节点都在插件里
-2. **客户端侧配 MCP server** —— `command` 指向 `mcp_server.py`，`env.COMFY_URL` 指 ComfyUI 地址
+1. **ComfyUI 侧装插件** —— 拷进 `custom_nodes/` 重启。控制面 `/mcp/*`、MCP 端点 `/mcp`
+   和 7 个节点都在插件里
+2. **客户端侧接上** —— 二选一：
+   - **单端口（推荐，不用装任何东西）**：MCP 服务器类型选 `http`，URL 填 `http://<comfy>:8188/mcp`
+   - **stdio（本机开发）**：`command` 指向 `mcp_server.py`，`env.COMFY_URL` 指 ComfyUI 地址
 
-验证：
+验证（两个都通才算好）：
 
 ```bash
-curl http://<comfy>:8188/mcp/ping     # 应返回 {"ok": true, "pong": true, ...}
+curl http://<comfy>:8188/mcp/ping     # 控制面 → {"ok": true, "pong": true, ...}
+curl http://<comfy>:8188/mcp          # MCP 端点 → {"name":"comfyui-mcp-bridge", "tools":18, ...}
 ```
 
 配好之后客户端要**重新加载 MCP server**。WorkBuddy 还要去连接器管理页点「信任 / 启用」，
@@ -96,18 +100,22 @@ curl http://<comfy>:8188/mcp/ping     # 应返回 {"ok": true, "pong": true, ...
 # 1. 自检（只读，不占 GPU，不提交任务）
 python scripts/doctor.py --url http://<comfy>:8188
 
-# 2. 如果自检说「现成工作流可跑」，让 agent 按配方 1 走一遍
+# 2. 手上有本仓库的话，再跑一遍协议层端到端
+#    （会真跑一张 256px 小图约 1 秒；加 --no-run 跳过 GPU）
+python tools/e2e_http_mcp.py --url http://<comfy>:8188 --save ./out
+
+# 3. 如果自检说「现成工作流可跑」，让 agent 按配方 1 走一遍
 #    → 应该拿到一个 mp4 + 内联预览 + 参数回显
 
-# 3. 如果自检说「混合生成可跑」，按配方 3 走一遍
+# 4. 如果自检说「混合生成可跑」，按配方 3 走一遍
 #    → 61 秒左右，两个探针分别回 [1,512,512,3] 和 [22,448,448,3]
 ```
 
-`doctor.py` 的退出码：`0` 至少一条路能跑 / `1` 控制面不通 / `2` 通了但没有可用的路。
-加 `--json` 给程序读。
+`doctor.py` 的退出码：`0` 至少一条路能跑 / `1` 控制面不通 /
+`2` 控制面通了但 `/mcp` 端点不通或没有可用的路。加 `--json` 给程序读。
 
-**自检最该看的三行**：控制面通不通、显卡总量多少、`diffusion_models` 和 `vae` 里有什么。
-这三项决定「能不能出视频」，其他都是细节。
+**自检最该看的四行**：控制面通不通、**MCP 端点通不通**（这一行不过，客户端就一个工具都列不出来）、
+显卡总量多少、`diffusion_models` 和 `vae` 里有什么。后两项决定「能不能出视频」，其他都是细节。
 
 ---
 

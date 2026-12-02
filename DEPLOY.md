@@ -21,12 +21,23 @@
 
 ## 1. 架构（一句话）
 
+**单端口（默认，客户端不装东西）：**
+
+```
+AI 客户端  ──MCP over HTTP──▶  ComfyUI :8188
+                                 └─ /mcp          ← MCP 端点（http_mcp.py）
+                                 └─ /mcp/*        ← 控制面 + 7 个节点
+                                 └─ 进程内入队 / output/（产物）
+```
+
+**双端口（本机开发，可选）：**
+
 ```
 AI 客户端  ──MCP(stdio)──▶  mcp_server.py（独立进程）
                                 │ HTTP
                                 ▼
                           ComfyUI :8188
-                            ├─ custom_nodes/comfyui-mcp-bridge  ← 控制面 /mcp/* + 6 个节点
+                            ├─ custom_nodes/comfyui-mcp-bridge  ← 控制面 /mcp/* + 7 个节点
                             └─ POST /prompt · GET /history · GET /view（官方接口）
 ```
 
@@ -49,16 +60,25 @@ git clone --depth 1 https://github.com/icjztdhop/comfyui-mcp-bridge-minimaxh3.gi
 重启 ComfyUI，日志应出现：
 
 ```
+[MCP Bridge] 已挂上进度旁路捕获
 [MCP Bridge] 控制面路由已挂载于 /mcp/*
-[MCP Bridge] 已注册 6 个节点: MCPBooleanInput, MCPFloatInput, MCPImageInput, MCPIntInput, MCPTextInput, MCPWorkflowInput
+[MCP Bridge] MCP 端点已挂载：POST/GET/DELETE /mcp（JSON-RPC over HTTP）
+[MCP Bridge] 已注册 7 个节点: MCPBooleanInput, MCPFloatInput, MCPImageInput, MCPIntInput, MCPProbe, MCPTextInput, MCPWorkflowInput
 ```
 
-验证：
+验证（两个都要通）：
 
 ```bash
 curl http://127.0.0.1:8188/mcp/ping
 # {"ok": true, "pong": true, "version": "1.0.0"}
+
+curl http://127.0.0.1:8188/mcp
+# {"name":"comfyui-mcp-bridge","version":"1.0.0","protocolVersion":"2025-06-18",
+#  "transport":"streamable-http","tools":18,"note":"..."}
 ```
+
+装到这一步，**单端口形态就已经可以用了** —— 客户端填 `http://<host>:8188/mcp` 即可，
+§3 那节可以整段跳过（那是给本机 stdio 开发准备的）。
 
 > 如果你用便携包（如 ModelScope 上的 `comfy_portable_cuda13.zip`），
 > 启动命令需要带上 `LD_LIBRARY_PATH=<便携包>/python/lib`；重启时只 kill ComfyUI 进程，
@@ -66,7 +86,10 @@ curl http://127.0.0.1:8188/mcp/ping
 
 ---
 
-## 3. 装 MCP 服务器侧（AI 客户端那台）
+## 3. 装 MCP 服务器侧（AI 客户端那台）· 仅 stdio 形态需要
+
+> **单端口形态请跳过本节。** 上面的插件装完，客户端填一个 URL 就够了，
+> 这一节是给「本机开发 / 客户端只支持 command」的场景准备的。
 
 MCP 服务器是**独立进程**，由 AI 客户端以 stdio 拉起，不需要手动常驻。
 它只依赖 `mcp` + `httpx`，**不需要 ComfyUI、不需要 GPU、不需要装本仓库的插件**。
@@ -144,12 +167,14 @@ python /绝对路径/comfyui-mcp-bridge/mcp_server.py
 
 ## 3.5 分发给别人：两半分开给
 
-这个项目的安装形态是**两半**，分发时必须分开说清楚，否则对方一定装错：
-
 | | 装在哪 | 怎么给 | 能不能用 pip |
 |---|---|---|---|
-| **控制面插件**（`/mcp/*` 路由 + 6 个节点） | ComfyUI 那台机器的 `custom_nodes/` | git clone / ComfyUI-Manager Git URL / zip 解压 | 见下方警告 |
-| **MCP 服务器**（`mcp_server.py`） | AI 客户端那台机器 | `uv tool run` / `pip install` / wheel | 就是给 pip 用的 |
+| **插件**（`/mcp` 端点 + `/mcp/*` 控制面 + 7 个节点） | ComfyUI 那台机器的 `custom_nodes/` | git clone / ComfyUI-Manager Git URL / zip 解压 | ❌ 见下方警告 |
+| **MCP 服务器**（`mcp_server.py`，仅 stdio 形态需要） | AI 客户端那台机器 | `uv tool run` / `pip install` / wheel | ✅ 就是给 pip 用的 |
+
+> **单端口形态只需要第一样。** 只装插件、客户端填 `http://<host>:8188/mcp`，
+> 对方机器上不用 Python、不用 pip、不用第二个进程。分发时先问一句「你只要能连
+> 一个 URL，还是要在本机跑 stdio」，答案不同给的东西完全不同。
 
 **插件分发**（对方只要有 ComfyUI）：
 
@@ -158,7 +183,8 @@ cd ComfyUI/custom_nodes
 git clone https://github.com/icjztdhop/comfyui-mcp-bridge-minimaxh3
 # 重启 ComfyUI，日志应出现：
 #   [MCP Bridge] 控制面路由已挂载于 /mcp/*
-#   [MCP Bridge] 已注册 6 个节点: ...
+#   [MCP Bridge] MCP 端点已挂载：POST/GET/DELETE /mcp（JSON-RPC over HTTP）
+#   [MCP Bridge] 已注册 7 个节点: ...
 ```
 
 或者在 ComfyUI-Manager 里「Install via Git URL」填同一个地址（已在 `DEPLOY.md` A 章验证）。
@@ -195,6 +221,11 @@ git clone https://github.com/icjztdhop/comfyui-mcp-bridge-minimaxh3
 ## 5. 验证（不接 AI，先 curl）
 
 ```bash
+# 0) MCP 端点自述 —— 客户端连的就是这个，它不通后面全白搭
+curl http://127.0.0.1:8188/mcp
+# {"name":"comfyui-mcp-bridge","version":"1.0.0","protocolVersion":"2025-06-18",
+#  "transport":"streamable-http","tools":18,"note":"..."}
+
 # 1) 控制面
 curl http://127.0.0.1:8188/mcp/ping
 
@@ -238,9 +269,16 @@ curl -X POST http://127.0.0.1:8188/mcp/run -H 'content-type: application/json' -
 | 现象 | 处理 |
 |------|------|
 | `/mcp/ping` 连不上 | ComfyUI 没起 / 端口错；先确认能打开 `http://host:8188` |
-| 连上但立刻断开、`Empty reply from server` | **本机代理劫持了非标准端口**。服务端默认 `COMFY_HTTP_TRUST_ENV=0`；确实要走代理就设 `COMFY_PROXY` |
+| `/mcp` 返回 404 | 插件版本旧（没有 HTTP MCP 端点）或根本没装。升级插件并重启，日志里要有「MCP 端点已挂载」那一行 |
+| `/mcp` 返回一大片 HTML | URL 少了 `/mcp`，打到了 ComfyUI Web UI |
+| 客户端能连但 `tools/list` 为空 | 插件在，但工作流没扫到；先 `curl /mcp/workflows` 看控制面 |
+| 连上但立刻断开、`Empty reply from server` | **本机代理劫持了非标准端口**。服务端默认 `COMFY_HTTP_TRUST_ENV=0`；确实要走代理就设 `COMFY_PROXY`；curl 排查时加 `--noproxy '*'` |
+| 入队报 `Prompt has no outputs` | `validate_prompt` 的 `partial_execution_list` 传了 `[]`。已修（必须传 `None`）；旧版本请升级 |
+| 入队报队列项字段对不上 / `not enough values to unpack` | ComfyUI 队列项是 5 元组还是 6 元组取决于版本。已按 `SENSITIVE_EXTRA_DATA_KEYS` 探测；旧版本请升级 |
+| 校验时每个节点都说「只有 0 个输出」 | 插件内 `object_info` 缺 `output` 槽位（只在插件内路径出现，stdio 走官方接口没事）。已修；旧版本请升级 |
+| `queue_status` 报 `get_running_queue` 不存在 | 该版本只有 `get_current_queue()`。已修；旧版本请升级 |
 | `/mcp/workflows` 为空 | 工作流没进扫描目录；确认 `custom_nodes/comfyui-mcp-bridge/mcp_workflows/` 有 json，且插件加载日志正常 |
-| 客户端看不到工具 | WorkBuddy 没点「信任/启用」；其它客户端没重启 |
+| 客户端看不到工具 | WorkBuddy 没点「信任/启用」；其它客户端没重启；HTTP 形态下还要确认 URL 是 `http://` 不是 `https://` |
 | 报 `value_not_in_list ... not in []` | 权重没下 / 名字对不上，按报错里的文件名补齐 |
 | 报「找不到工作流 'xxx'」 | `tools/list` 里显示的是**工具名**，磁盘上是**文件名**，两者通常不同。现在两个都认；还不行就按报错里列出的「文件名（工具名 …）」原样拷一个 |
 | 报「无法解析图片来源」 | 必填图片端口传了不存在的文件名；可选端口别依赖节点上留的 fallback |
@@ -254,17 +292,23 @@ curl -X POST http://127.0.0.1:8188/mcp/run -H 'content-type: application/json' -
 
 ```
 comfyui-mcp-bridge/                # 仓库根 = ComfyUI 节点包
-├── __init__.py                    # 节点入口 + /mcp/* 路由注册
-├── nodes.py                       # 6 个 MCP*Input 节点
+├── __init__.py                    # 节点入口 + /mcp/* 控制面 + /mcp 端点注册
+├── nodes.py                       # 7 个节点（6 个 MCP*Input + 1 个探针）
 ├── routes.py                      # 控制面 /mcp/*（发现、编译、上传、运行）
+├── http_mcp.py                    # MCP over HTTP 协议层（/mcp，手写 JSON-RPC）
+├── tool_specs.py                  # 17 个内置工具的唯一定义（stdio 与 HTTP 共用）
+├── tool_impl.py                   # 17 个工具的实现（进程内调，HTTP 形态用）
+├── mcp_graph.py                   # 纯逻辑：校验、提示、图操作（两版共用）
+├── mcp_server.py                  # MCP stdio 服务器（独立进程，只依赖 mcp+httpx）
 ├── ports.py                       # 端口扫描 + 参数注入 + 可选支路摘除
 ├── graph_convert.py               # UI→API 转换（点路径输入 / bypass / mute）
 ├── media.py                       # 图片来源解析（URL / data URI / 路径 / base64）
-├── mcp_server.py                  # MCP stdio 服务器（独立进程，只依赖 mcp+httpx）
 ├── mcp_workflows/
 │   └── MiniMax_H3_mcp.json        # 示例工作流（已包装成 MCP tool）
-├── tests/                         # 68 + 45 + 96 项，无需 GPU
+├── tests/                         # 全离线，无需 GPU；含 test_http_mcp.py
+├── tools/e2e_http_mcp.py          # 真机端到端验收（纯标准库）
+├── skill/                         # 给 agent 的上手包（可单独 zip 分发）
 ├── examples/clients/              # 各 AI 客户端 MCP 配置
-├── PROTOCOL.md                    # 协议细节
+├── PROTOCOL.md                    # 协议细节（含 /mcp 的 JSON-RPC 契约）
 └── DEPLOY.md                      # 本文件
 ```

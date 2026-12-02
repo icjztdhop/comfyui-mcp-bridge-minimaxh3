@@ -26,6 +26,9 @@ BASE = ""
 SESSION = {"id": None}
 STATUS = {"ok": 0, "fail": 0}
 
+# 给了 --save 就把内联回来的产物落盘，方便人眼核对"协议通了、图也是对的"。
+SAVE_DIR = ""
+
 
 def check(label: str, cond: bool, detail: object = "") -> None:
     if cond:
@@ -175,6 +178,12 @@ def main(run_graph: bool) -> None:
                 raw = base64.b64decode(img["data"])
                 check(f"内联是合法 PNG（{len(raw)} 字节）",
                       raw[:8] == b"\x89PNG\r\n\x1a\n", raw[:8])
+                if SAVE_DIR:
+                    os.makedirs(SAVE_DIR, exist_ok=True)
+                    path = os.path.join(SAVE_DIR, "mcp_inline.png")
+                    with open(path, "wb") as fh:
+                        fh.write(raw)
+                    print(f"       已存到 {path}")
             print(f"       {head.splitlines()[0]}")
 
     print("=" * 64)
@@ -186,7 +195,10 @@ if __name__ == "__main__":
     ap.add_argument("--url", default=os.environ.get("COMFY_URL", "http://127.0.0.1:8188"),
                     help="ComfyUI 根地址（脚本自己拼 /mcp）")
     ap.add_argument("--no-run", action="store_true", help="跳过真跑图，不占 GPU")
+    ap.add_argument("--save", default="", metavar="DIR",
+                    help="把第 8 段内联回来的图存到 DIR，用于人眼核对")
     args = ap.parse_args()
+    SAVE_DIR = args.save
     BASE = args.url.rstrip("/") + "/mcp"
     main(run_graph=not args.no_run)
     sys.exit(1 if STATUS["fail"] else 0)

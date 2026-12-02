@@ -76,7 +76,73 @@ def http_json(base: str, path: str, timeout: float):
         return None, reason
     except json.JSONDecodeError:
         return None, "返回不是 JSON（可能被代理劫持，返回了 HTML 错误页）"
+    except TimeoutError:
+        return None, "超时（地址不可达 / 防火墙拦了）"
     except Exception as exc:  # noqa: BLE001 - 自检脚本不该因任何异常退出
+        return None, f"{type(exc).__name__}: {exc}"
+
+
+def mcp_handshake(base: str, timeout: float):
+    """走一遍 MCP 握手：initialize → tools/list。返回 (摘要, error)。
+
+    只发标准库能发的 POST，不依赖 mcp SDK —— 这个脚本要在任何机器上直接跑。
+    """
+    url = base.rstrip("/") + "/mcp"
+    headers = {
+        "content-type": "application/json",
+        "accept": "application/json, text/event-stream",
+    }
+    init = {
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "doctor", "version": "1"},
+        },
+    }
+
+    def post(payload, session=None):
+        hdrs = dict(headers)
+        if session:
+            hdrs["mcp-session-id"] = session
+        req = urllib.request.Request(
+            url, data=json.dumps(payload).encode("utf-8"), headers=hdrs, method="POST"
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read()
+            sid = resp.headers.get("mcp-session-id") or resp.headers.get("Mcp-Session-Id")
+        return json.loads(body.decode("utf-8", "replace")), sid
+
+    try:
+        first, sid = post(init)
+        result = first.get("result") or {}
+        info = result.get("serverInfo") or {}
+
+        second, _ = post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, sid)
+        tools = (second.get("result") or {}).get("tools") or []
+
+        return {
+            "server": info.get("name") or "?",
+            "version": info.get("version") or "?",
+            "protocol": result.get("protocolVersion") or "?",
+            "tools": len(tools),
+            "names": [t.get("name") for t in tools],
+            "session": bool(sid),
+        }, None
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None, "404 —— 插件没装，或版本旧到没有 /mcp 端点"
+        return None, f"HTTP {exc.code}"
+    except urllib.error.URLError as exc:
+        reason = str(exc.reason)
+        if "refused" in reason.lower():
+            return None, "连接被拒（ComfyUI 没起？端口不对？）"
+        return None, reason
+    except json.JSONDecodeError:
+        return None, "返回不是 JSON（地址少了 /mcp？打到了 Web UI？）"
+    except TimeoutError:
+        return None, "超时（地址不可达 / 防火墙拦了）"
+    except Exception as exc:  # noqa: BLE001
         return None, f"{type(exc).__name__}: {exc}"
 
 
@@ -89,6 +155,11 @@ def probe(base: str, timeout: float) -> dict:
     out["bridge_ms"] = round((time.time() - t) * 1000)
     out["bridge"] = ping if ping else None
     out["bridge_error"] = err
+
+    # MCP 端点：这才是 AI 客户端真正连的东西。控制面活着不代表它活着。
+    mcp, mcp_err = mcp_handshake(base, timeout)
+    out["mcp"] = mcp
+    out["mcp_error"] = mcp_err
 
     stats, err = http_json(base, "/system_stats", timeout)
     out["system"] = stats
@@ -146,6 +217,17 @@ def analyse(raw: dict) -> dict:
                 "queue": {"running": running, "pending": pending}}
 
     flows = raw.get("flows") or []
+
+    # MCP 端点是客户端连通性的根：它不通，工具再多也送不到模型手里。
+    if raw.get("mcp"):
+        verdicts.append(("ok", f"MCP 端点可用：{raw['mcp']['tools']} 个工具，"
+                               f"客户端填 {raw['url'].rstrip('/')}/mcp"))
+    elif raw.get("bridge") is not None:
+        verdicts.append(("bad", f"控制面在，但 MCP 端点不通：{raw.get('mcp_error')} —— "
+                                "AI 客户端会一个工具都列不出来"))
+    else:
+        verdicts.append(("warn", f"MCP 端点无法判断：{raw.get('mcp_error')}"))
+
     if flows:
         names = [f.get("tool_name") or f.get("workflow") for f in flows]
         verdicts.append(("ok", f"现成工作流可跑（{len(flows)} 个）：{' / '.join(names[:6])}"))
@@ -237,6 +319,28 @@ def render(raw: dict, verdict: dict) -> None:
             print("          → ComfyUI 没起，或地址 / 端口不对。")
         else:
             print("          → 插件没装或改完没重启。控制面不存在时，生成一定不行。")
+    # MCP 端点：客户端真正连的东西。和控制面是两回事，要分开报。
+    mcp = raw.get("mcp")
+    if mcp:
+        print(f"MCP 端点  {M['ok']} {mcp['server']} v{mcp['version']} · "
+              f"协议 {mcp['protocol']} · {mcp['tools']} 个工具")
+        if mcp.get("session"):
+            print("          客户端 URL：  " + raw["url"].rstrip("/") + "/mcp")
+        else:
+            print(f"          {M['warn']}握手成功但没拿到 session 头，"
+                  "某些客户端会因此拒绝继续")
+    else:
+        err = str(raw.get("mcp_error") or "")
+        print(f"MCP 端点  {M['bad']} {err}")
+        if "404" in err:
+            print("          → 插件版本旧到还没有 /mcp 端点，"
+                  "或者你连的根本不是这个 ComfyUI。升级插件并重启。")
+            print("            （如果你走的是 stdio 形态、客户端填的是 mcp_server.py，"
+                  "这条不影响使用。）")
+        elif "标记" in err or "JSON" in err:
+            print("          → URL 少了 /mcp，打到了 Web UI。")
+        else:
+            print("          → 端点不通时 AI 客户端会一个工具都列不出来。")
 
     if stats:
         ver = stats.get("system", {}).get("comfyui_version") or "?"
@@ -350,6 +454,10 @@ def main() -> int:
 
     if not raw.get("bridge"):
         return 1
+    # 端点不通时 AI 客户端一个工具都拿不到，所以即使控制面能列工作流也不算"能跑"。
+    # 走 stdio 形态的人在旧版插件上会吃到这个 2，属于预期（见上面的提示文字）。
+    if raw.get("mcp") is None:
+        return 2
     ok = any(level == "ok" for level, _ in verdict["verdicts"])
     return 0 if ok else 2
 

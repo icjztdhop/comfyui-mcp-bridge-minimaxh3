@@ -8,9 +8,18 @@
 
 **症状**：工具列表里没有任何 `comfy_*` 工具，模型说"我无法生成视频"。
 
-**原因**：MCP 服务器没被客户端拉起，或配错了 `command` / `args`。
+**原因**：客户端那边根本没连上 MCP。「连不上」有两种形态，先分清是哪种。
 
-**动作**：停。这不是能力问题，是配置问题。告诉用户需要两步（缺一不可）：
+### 先判断：客户端填的是命令还是 URL
+
+| 客户端配置长什么样 | 形态 | 连不上的表现 |
+|---|---|---|
+| `command` + `args` 指向 `mcp_server.py` | stdio | 通常还能列出 `comfy_connection_problem` 告诉你为什么 |
+| `url: http://<host>:8188/mcp` | HTTP 单端口 | **连 `tools/list` 都失败**，一个工具都没有 |
+
+### 形态 1：stdio（`mcp_server.py`）
+
+MCP 服务器没被客户端拉起，或配错了 `command` / `args`。告诉用户需要两步（缺一不可）：
 
 1. ComfyUI 侧装插件（控制面 `/mcp/*` 和节点都在插件里，**不是可选的**）
 2. AI 客户端侧配 MCP server，`env.COMFY_URL` 指向 ComfyUI 地址
@@ -18,9 +27,45 @@
 配好后客户端要**重新加载 MCP server**（WorkBuddy 还要在连接器管理页点"信任/启用"）。
 验证：`curl http://<comfy>:8188/mcp/ping` 应返回 `{"ok": true, "pong": true, ...}`。
 
+### 形态 2：HTTP 单端口（`/mcp`）
+
+**这里没有诊断工具可用** —— HTTP 形态的"MCP 服务器"就是 ComfyUI 本身，
+它挂了就是彻底连不上，塞不进任何东西。只能让用户按顺序确认：
+
+```bash
+# ① 端点是不是活的（自述，含协议版本和工具数）
+curl http://<host>:8188/mcp
+# {"name":"comfyui-mcp-bridge","version":"1.0.0","protocolVersion":"2025-06-18",
+#  "transport":"streamable-http","tools":18,...}
+```
+
+| `curl` 的结果 | 含义 | 动作 |
+|---|---|---|
+| 返回上面那段 JSON | 端点好的，问题在客户端侧 | 查客户端 URL 有没有写错（少了 `/mcp`、路径写成 `/mcp/`、用了 https）、有没有加多余 header |
+| 404 | ComfyUI 起着，但插件没装或版本旧 | 装/更新插件并重启 ComfyUI |
+| 000 / 连接被拒 | ComfyUI 没起，或端口不对 | 查进程和端口 |
+| 返回 HTML 一大片 | 打到了 ComfyUI 的 Web UI 根路径 | URL 少了 `/mcp` |
+| `Empty reply from server` | 本机全局代理劫持 | `curl` 加 `--noproxy '*'`；客户端所在机器同理 |
+
+装好插件后，ComfyUI 启动日志里必须有这一行，没有就是没挂上：
+
+```
+[MCP Bridge] MCP 端点已挂载：POST/GET/DELETE /mcp（JSON-RPC over HTTP）
+```
+
+要一次验完整个链路（协议、工具、坏图拦截、真跑一张图），用仓库里的：
+
+```bash
+python tools/e2e_http_mcp.py --url http://<host>:8188
+```
+
+加 `--no-run` 跳过 GPU，加 `--save ./out` 把内联回来的图存下来人工核对。
+
 ---
 
 ## 只有 `comfy_connection_problem`
+
+**这条只适用于 stdio 形态**；HTTP 形态下连不上就是个空工具列表，没有这个占位工具。
 
 **症状**：工具列表最前面出现 `comfy_connection_problem`，工作流工具全没了。
 

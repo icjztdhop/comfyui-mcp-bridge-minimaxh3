@@ -20,8 +20,14 @@ agent_created: true
 | 结果 | 含义 | 你该做什么 |
 |---|---|---|
 | 返回队列 | 通了 | 继续往下 |
-| 工具列表里**只有** `comfy_connection_problem` | 连不上 ComfyUI | 调它看原因，按返回的建议处理；别硬试生成 |
-| 根本没有 `comfy_*` 工具 | MCP 没接上 | 停下，告诉用户需要先配 MCP server，附 `references/troubleshooting.md` §「MCP 没接上」 |
+| 工具列表里**只有** `comfy_connection_problem` | 连不上 ComfyUI（**仅 stdio 形态**有这个占位工具） | 调它看原因，按返回的建议处理；别硬试生成 |
+| 工具列表是空的 / 连 `tools/list` 都失败 | **HTTP 形态**下 ComfyUI 挂了或端口不对 | 停下，让用户先确认 `http://<host>:8188/mcp` 能不能打开，见 [`references/troubleshooting.md`](references/troubleshooting.md) §「MCP 端点连不上」 |
+| 根本没有 `comfy_*` 工具 | MCP 没接上 | 停下，告诉用户需要先配 MCP server，附 [`references/troubleshooting.md`](references/troubleshooting.md) §「MCP 没接上」 |
+
+**为什么两种形态的失败长得不一样**：stdio 版是本地进程，它能连上 ComfyUI 才能列出工具，
+所以它有能力在连不上时塞一个 `comfy_connection_problem` 进来告诉你原因；HTTP 版的
+"服务器"就是 ComfyUI 本身，它挂了就是连不上，此时你连工具列表都拿不到。
+后者你看不到任何诊断工具，只能靠用户确认地址。
 
 **不要**在没有工具时报"我无法生成视频"就结束——那是配置问题，不是能力问题，用户需要知道差哪一步。
 
@@ -191,5 +197,10 @@ LATENT 给统计量，AUDIO 存 wav，字符串原样返回。
 ## 这个包不负责什么
 
 - 不装 ComfyUI、不下模型 —— 那是部署，见仓库 `DEPLOY.md`
-- 不改 ComfyUI 本体 —— 它只通过官方 `/prompt`、`/history`、`/view` 和插件的 `/mcp/*` 说话
+- 不改 ComfyUI 本体 —— 它只通过插件的 `/mcp/*` 和 ComfyUI 的排队/产物接口说话
 - 不保证任意组合能跑 —— 显存和磁盘是硬边界，`references/limits.md` 里是实测值，不是估算
+
+**关于你走的哪条传输**：工具名、参数表、返回形状在两种形态下**完全一样**，
+所以你不需要判断自己连的是 `/mcp`（HTTP）还是 `mcp_server.py`（stdio）。
+唯一会暴露差异的是失败形态（见第 0 步）和进度推送（HTTP 不主动推进度，
+长任务卡住时返回文本里会带「当前节点 x/y」，也可以自己轮 `comfy_queue_status`）。
