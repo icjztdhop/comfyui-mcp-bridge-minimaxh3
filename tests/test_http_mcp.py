@@ -325,13 +325,16 @@ async def main():
             def put(self, item):
                 self.items.append(item)
 
-        async def run_case(validate, label):
+        async def run_case(validate, label, sensitive=False, partial_seen=None):
             queue = _FakeQueue()
             instance = SimpleNamespace(number=10, prompt_queue=queue)
             server_mod = pytypes.ModuleType("server")
             server_mod.PromptServer = SimpleNamespace(instance=instance)
             exec_mod = pytypes.ModuleType("execution")
             exec_mod.validate_prompt = validate
+            if sensitive:
+                # 有这个常量说明是新版：队列项多一个 sensitive 字典
+                exec_mod.SENSITIVE_EXTRA_DATA_KEYS = {"auth_token"}
             saved = {k: sys.modules.get(k) for k in ("server", "execution")}
             sys.modules["server"] = server_mod
             sys.modules["execution"] = exec_mod
@@ -345,8 +348,14 @@ async def main():
                         sys.modules.pop(key, None)
                     else:
                         sys.modules[key] = value
-            check(label, bool(pid) and num == 10 and len(queue.items) == 1,
-                  (pid, num, len(queue.items)))
+            item = queue.items[0] if queue.items else ()
+            want = 6 if sensitive else 5
+            check(label, bool(pid) and num == 10 and len(item) == want,
+                  f"pid={pid} num={num} 队列项长度={len(item)}（期望 {want}）")
+            if partial_seen is not None:
+                check(f"{label}：partial_execution_list 传 None",
+                      partial_seen.get("value", "missing") is None,
+                      partial_seen.get("value", "missing"))
 
         def v_old(prompt):
             return (True, None, [], {})
@@ -354,13 +363,15 @@ async def main():
         def v_mid(prompt_id, prompt):
             return (True, None, [], {})
 
-        async def v_new(prompt_id, prompt, partial_execution_list):
-            assert partial_execution_list == [], partial_execution_list
+        def v_new(prompt_id, prompt, partial_execution_list):
+            seen["value"] = partial_execution_list
             return (True, None, [], {})
 
+        seen: dict = {}
         await run_case(v_old, "老版 sync(prompt)")
         await run_case(v_mid, "中间版 sync(prompt_id, prompt)")
-        await run_case(v_new, "新版 async(prompt_id, prompt, partial_execution_list)")
+        await run_case(v_new, "新版 (prompt_id, prompt, partial_execution_list)", partial_seen=seen)
+        await run_case(v_new, "新版 + 6 元组队列项", sensitive=True)
     finally:
         await client.close()
 

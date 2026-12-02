@@ -648,20 +648,29 @@ def register(routes: web.RouteTableDef) -> None:
 async def _enqueue(prompt: Dict[str, Any], client_id: str) -> Tuple[str, int]:
     """走 ComfyUI 内部把 prompt 排进队列。
 
-    ``validate_prompt`` 在各版本间变过三次，这里按**参数名**而不是个数去适配：
+    这里**照抄官方 ``/prompt`` 的做法**，不自己发明。三个细节都是真机上撞出来的：
 
-    * 老版：``validate_prompt(prompt)``，同步
-    * 中间：``validate_prompt(prompt_id, prompt)``，同步
-    * 新版：``async validate_prompt(prompt_id, prompt, partial_execution_list)``
-
-    按位置猜一定会漏掉第三种——真机上就是先报了
-    ``missing 1 required positional argument: 'partial_execution_list'``。
+    1. ``validate_prompt`` 在各版本间变过三次：
+       老版 ``(prompt)``、中间 ``(prompt_id, prompt)``、
+       新版 ``async (prompt_id, prompt, partial_execution_list)``。
+       按位置猜必然漏第三种，所以按**参数名**映射。
+    2. ``partial_execution_list`` 默认必须是 ``None``，不能给 ``[]``。
+       给空列表会被判成「Prompt has no outputs」——同一张图官方能跑，我们跑不了。
+    3. 队列项在新版本是 **6 元组**（末尾多一个 sensitive 字典），
+       老版本是 5 元组。多给了旧的解包会崩，少给了新的会崩，所以按
+       ``execution.SENSITIVE_EXTRA_DATA_KEYS`` 是否存在来判断。
     """
     import execution  # type: ignore
     from server import PromptServer  # type: ignore
 
     server = PromptServer.instance
     prompt_id = str(uuid.uuid4())
+
+    # 官方入队前会先应用节点替换，不做的话某些组件的参数不会生效
+    try:
+        server.node_replace_manager.apply_replacements(prompt)
+    except Exception:  # noqa: BLE001 - 老版本没有这个管理器
+        pass
 
     validate = execution.validate_prompt
     signature = inspect.signature(validate)
@@ -672,7 +681,7 @@ async def _enqueue(prompt: Dict[str, Any], client_id: str) -> Tuple[str, int]:
         elif name == "prompt":
             args.append(prompt)
         elif name == "partial_execution_list":
-            args.append([])
+            args.append(None)
         elif param.default is inspect.Parameter.empty:
             # 不认识的必填参数：给 None，让 ComfyUI 自己的报错说话
             args.append(None)
@@ -692,8 +701,16 @@ async def _enqueue(prompt: Dict[str, Any], client_id: str) -> Tuple[str, int]:
 
     number = server.number
     server.number += 1
-    extra_data = {"client_id": client_id}
-    server.prompt_queue.put((number, prompt_id, prompt, extra_data, outputs))
+    extra_data = {
+        "client_id": client_id,
+        "create_time": int(time.time() * 1000),
+    }
+
+    if hasattr(execution, "SENSITIVE_EXTRA_DATA_KEYS"):
+        item = (number, prompt_id, prompt, extra_data, outputs, {})
+    else:
+        item = (number, prompt_id, prompt, extra_data, outputs)
+    server.prompt_queue.put(item)
     return prompt_id, number
 
 
