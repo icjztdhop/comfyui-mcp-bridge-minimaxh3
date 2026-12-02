@@ -169,8 +169,9 @@ agent 可以在提交前反复跑，不产生 GPU 成本。
 |---|---|
 | `comfy_node_catalog` | 节点目录（关键词/分类过滤 + 分页） |
 | `comfy_node_schema` | 单节点完整输入定义；标明「必须连线」vs「可直接填值」 |
+| `comfy_list_models` | 模型清单：按目录列权重 + 每个输入位置能填什么 + 哪些节点在用 |
 | `comfy_validate_graph` | 上述校验器 |
-| `comfy_run_graph` | 提交任意 API 图 → 进度 → 产物 + 探针快照 +（失败时）诊断包 |
+| `comfy_run_graph` | 提交任意 API 图 → 进度 → 产物 + 探针快照 + 参数回显 +（失败时）诊断包 |
 
 `comfy_run_graph` 参数：
 
@@ -195,6 +196,46 @@ agent 可以在提交前反复跑，不产生 GPU 成本。
 注意：固化的是 **API 格式**图，要转回 UI 格式才能被人接手在界面里打开调试——
 这一步在阶段三做，阶段二先只保证「能被再次调用」。
 
+### 5.2 模型清单：为什么不能靠输入名猜
+
+`/object_info` 里模型文件和普通枚举**完全同形**（都是 `COMBO` + 字符串选项），
+节点定义里没有任何字段说"这是 lora"。而同一批文件会被几十个输入复用：
+
+```
+lora_name / lora_1_name … lora_50_name   → 同一批 lora
+vae_name / vae_name_1 … vae_name_10      → 同一批 vae
+```
+
+所以判定分两步，各管一件事：
+
+1. **是不是模型文件** —— 看选项里有没有 `.safetensors` / `.ckpt` / `.gguf` 这类后缀。
+   不看输入名，`stage_a`、`model`、`bbox_detector` 这些怪名字照样认得出。
+   注意**不能要求"全部都像"**：`vae_name` 的选项是
+   `[audio_vae.safetensors, video_vae.safetensors, pixel_space]`，
+   夹了个非文件哨兵，要求全像会把整类 VAE 漏掉。
+2. **属于哪一类** —— 先按输入名猜（别名表 + 词根），再用 `/models/<folder>`
+   的真实文件表反查：一个文件同时出现在两个目录的概率极低，覆盖过半就采用。
+   猜不出来就留空，归到「未识别目录」，绝不硬塞（实测 `pose_estimator`、
+   sam2 的 `model` 就是这种：文件在 `custom_nodes` 自带的目录里，`/models` 不枚举）。
+
+`/models` 只在 ComfyUI 0.3.x 之后才有；404 时退化成"只看节点定义"，
+照样能回答"这个输入能填哪些文件"，只是没有目录名和"某类根本没装"这个信息。
+
+### 5.3 参数回显：让"完全控制"可对账
+
+`comfy_run_graph` 在成功和失败两条路上都会回显：
+
+```
+模型：diffusion_models=... · text_encoders=... · vae=..., ...
+参数：11.noise_seed=83914 · 10.steps=8 · 5.width=448 · 5.length ←6 ComfyMathExpression(value=0.25, expression='max(5, round(a * 24)) …')
+```
+
+* 模型文件不重复进参数行（上面那行已经列全了）；
+* 关键是**连线要能摊平**：`length` 连到 `ComfyMathExpression` 时，把链式上游的
+  `value` / `expression` 一起带出来 —— 否则混合生成出了问题，根本看不出这次到底是几秒；
+* 参数行按"事后最想核对"的顺序排（seed / steps / 时长 / 尺寸 / 提示词 …），
+  超长才截断，并说明还有几个没列。
+
 ---
 
 ## 6. 分阶段
@@ -213,10 +254,15 @@ agent 可以在提交前反复跑，不产生 GPU 成本。
 6. `comfy_run_graph`：提交任意图 + 探针快照归组 + `save_as` 固化
 7. 失败诊断包（错误 + **本次日志增量** + 版本/环境/显卡）
 
+**阶段二·补（模型与参数完全可控）— 已完成**
+8. `comfy_list_models` + `NodeIndex.model_inputs()` 反向索引（§5.2）
+9. `graph_params()` 参数回显 + 模型文件写错的定向提示（§5.3）
+10. `tools/e2e_graph.py mixed`：生成 → 首帧 → 再生成，真机 6 秒跑通
+
 **阶段三（可选增强）**
-8. 标记已有节点（不插探针节点）：hook `executed` 事件按 `node_id` dump
-9. 固化时把 API 图转回 UI 格式，方便人接手在界面里调试
-10. 节点目录的 skill 优化（常用组合 recipe、按任务给候选子图）
+11. 标记已有节点（不插探针节点）：hook `executed` 事件按 `node_id` dump
+12. 固化时把 API 图转回 UI 格式，方便人接手在界面里调试
+13. 节点目录的 skill 优化（常用组合 recipe、按任务给候选子图）
 
 ---
 
@@ -227,9 +273,10 @@ agent 可以在提交前反复跑，不产生 GPU 成本。
 | `tiny`：catalog 查 `EmptyImage` + `ImageInvert` → 拼 4 节点图 | 校验通过，1.0 秒跑完，探针回 `shape [1,512,512,3]` + 快照 |
 | `guard`：缺 `images` + 不存在的节点 | 提交前拦下，4 条错误 + 2 条改法提示，**零 GPU 消耗** |
 | `real`：MiniMax-H3 真工作流 35 节点 + 探针 | 校验通过；86.4 秒；**85 次进度回调**；探针回 `shape [56,480,864,3]` + 2 张快照；视频 115–184KB 落盘 |
+| `mixed`：t2v → 首帧 → 再拿它做 i2v（28 节点 / 42 连线） | 校验通过；**6.1 秒**；两段各出一个 mp4（40KB / 16KB）；两个探针都回 `[5,256,448,3]`；参数回显里模型 4 类齐全、`length ← ComfyMathExpression(value=0.25)` 摊得开 |
 | 失败路径（假 ComfyUI 注入 OOM） | 返回原始报错 + traceback + 本次日志 + 版本/显卡/启动参数 |
 
-### 三个只有真跑才会暴露的坑
+### 四个只有真跑才会暴露的坑
 
 1. **V3 动态类型会引发大面积误报。** ComfyUI 0.3x 的 `COMFY_MATCHTYPE_V3`
    （switch 节点）、`COMFY_AUTOGROW_V3`（`values.a` / `ref_images.ref_image_0`）、
@@ -242,6 +289,13 @@ agent 可以在提交前反复跑，不产生 GPU 成本。
    `session` 只能从 `request_context` 摸。两条路都要兜（见 `_report_progress`）。
 3. **ComfyUI 对完全相同的 prompt 会命中执行缓存。** 第二次跑同一张图 1 秒就
    "完成"，进度、耗时、探针快照全是上一次的缓存结果 —— 验证耗时类指标时必须换 `seed`。
+4. **可增长输入组的子字段是"按位"的。** `ComfyMathExpression.values` 是
+   `min: 1` + `names: [a,b,c…]`，只写 `values.b` 会被入队阶段拒掉：
+   `Required input is missing a` —— 想给第 2 个值，得先有第 1 个。
+   静态校验原先只看"父字段存不存在"，于是漏了这种错，白白提交一次。
+   现在 `autogrow_required_children()` 会把 `min` 换算成"前 N 个子字段必须给"，
+   并且 `intentional_empty=["3.values"]` 可以整组声明留空。
+   **教训**：`COMFY_*_V3` 只"放过"是不够的，模板里的 `min` / `names` 得当成约束读进来。
 
 ---
 

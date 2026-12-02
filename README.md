@@ -310,7 +310,7 @@ mcpServers:
 
 服务器暴露两类工具：
 
-**内置工具（16 个 + 1 个连接故障诊断工具）：**
+**内置工具（17 个 + 1 个连接故障诊断工具）：**
 
 | 工具 | 作用 |
 |------|------|
@@ -328,8 +328,9 @@ mcpServers:
 | `comfy_refresh_tools` | 重新扫描并刷新工具列表 |
 | `comfy_node_catalog` | **节点字典·查**：按名字/接受类型/产出类型/分类搜节点（1200+ 节点，只能按需查） |
 | `comfy_node_schema` | **节点字典·详**：一个节点的全部输入、默认值、枚举可选项、输出 slot 序号 |
+| `comfy_list_models` | **模型清单**：按目录列出装了哪些权重，并说明每个位置能填哪些、哪些节点在用 |
 | `comfy_validate_graph` | **提交前校验**：连线引用、输出序号、类型、必填缺失、枚举、环、死分支 |
-| `comfy_run_graph` | **跑 agent 自己连的图**：校验 → 提交 → 每秒进度 → 探针回传 → 失败诊断包 |
+| `comfy_run_graph` | **跑 agent 自己连的图**：校验 → 提交 → 每秒进度 → 探针回传 → 失败诊断包 + 参数回显 |
 
 > `comfy_run_workflow` / `comfy_describe_workflow` 的 `workflow` 参数，
 > **工具名和文件名都认**：`minimax_h3_ref2v`（`tools/list` 里显示的名字）和
@@ -382,6 +383,34 @@ comfy_run_graph(graph={...})              # 提交，每秒进度，探针回传
   校验会放过它并记一条 info；声明了但字段其实有值，会反过来提醒你声明无效。
 * **`save_as` / `tool_name`**：跑通之后顺手把这图存成 ComfyUI 上的工作流；
   没写 `MCPWorkflowInput` 的话会自动补一个，于是它立刻变成一个新的 MCP 工具。
+
+还有一件必须查、不能猜的事：**用哪个权重**。
+
+```
+comfy_list_models(kind="diffusion_models")
+→ {"diffusion_models": {"files": ["minimax_h3_ref2va_pruned_int8_convrot.safetensors"],
+                        "inputs": ["unet_name"], "nodes": ["UNETLoader"]}}
+```
+
+在 `/object_info` 里，模型文件和普通枚举长得一模一样（都是 COMBO），所以判定方式是
+「选项里出现 `.safetensors` / `.ckpt` / `.gguf` 这类后缀」，再拿 `/models/<目录>`
+的真实文件表反查它属于哪一类 —— 输入名叫 `model`、`stage_a`、`lora_7_name` 的时候，
+靠名字根本猜不出来。`comfy_node_schema` 因此会多出 `model_kind` 与
+`model_files_total`；`comfy_validate_graph` 通过时也会先说一句「会加载的模型」，
+写错文件名则直接列出这台机器上真实可选的文件和最接近的那个名字。
+
+跑完（或跑挂）都会回显这次到底用了什么，方便对账：
+
+```
+模型：diffusion_models=minimax_h3_ref2va_pruned_int8_convrot.safetensors · vae=...
+参数：11.noise_seed=83914 · 10.steps=8 · 5.length ←6 ComfyMathExpression(value=0.25, expression='max(5, round(a * 24)) …')
+```
+
+**混合生成**（先生成、再拿这个结果继续生成）不需要落盘：上一段的 `IMAGE` 输出
+直接连进下一段的 `ref_images.ref_image_0` 就行，中间没有 `LoadImage`、没有文件往返。
+浮点运算也照常：时长写成 `ComfyMathExpression`，`a` 由上游节点给，
+`comfy_run_graph` 会把表达式和实参一起回显。`tools/e2e_graph.py mixed` 是一张
+28 节点、两段视频、6 秒跑完的现成例子。
 
 失败时 `comfy_run_graph` 返回完整诊断包：ComfyUI 原始报错 + traceback +
 **这次生成开始之后**的终端日志增量（不是整个 log 文件）+ ComfyUI/Python/PyTorch
@@ -561,11 +590,11 @@ python tests/test_mcp_server.py   # 99 项
 # 工作流解析：工具名 / 文件名双向认、报错里两个名字都写出来
 python tests/test_routes.py       # 15 项（需要 aiohttp，本地没装会自动跳过）
 
-# 节点索引 / 图校验 / 诊断包（纯逻辑，零依赖）
-python tests/test_graph.py        # 87 项
+# 节点索引 / 图校验 / 诊断包 / 模型清单 / 参数回显（纯逻辑，零依赖）
+python tests/test_graph.py        # 144 项
 
 # 动态编排链路：当字典查 → 校验 → 跑图 → 探针回传 → 失败诊断包（假 ComfyUI + 真 MCP 会话）
-python tests/test_dynamic.py      # 60 项（需要 mcp，缺依赖会自动跳过）
+python tests/test_dynamic.py      # 83 项（需要 mcp，缺依赖会自动跳过）
 ```
 
 环境：Python ≥ 3.10，MCP 服务器侧需 `mcp>=1.2` + `httpx`
@@ -587,12 +616,14 @@ python tools/e2e_smoke.py run            # 真跑一次生成，产物落 tools/
 
 它会真的起 `mcp_server.py` 子进程、真的握手、真的上传图片、真的等 GPU 出片。
 
-动态编排这一层另有三个子命令，分别验「编排闭环」「提交前的护栏」「长任务的进度与探针」：
+动态编排这一层另有四个子命令，分别验「编排闭环」「提交前的护栏」「长任务的进度与探针」
+「混合生成 + 参数全由 agent 指定」：
 
 ```bash
 python tools/e2e_graph.py tiny    # 从零拼一张小图（不加载权重，几秒）
 python tools/e2e_graph.py guard   # 坏图必须在提交前被拦住（零 GPU 消耗）
 python tools/e2e_graph.py real --workflow MiniMax_H3_mcp --duration 2 --timeout 480
+python tools/e2e_graph.py mixed --duration 0.25 --steps 8   # 生成 → 首帧 → 再生成
 ```
 换个工具或换批图：`--tool my_tool --images 2 --duration 3`；
 想把某个权重临时换掉（比如省磁盘的 int8 VAE）：
